@@ -2,6 +2,8 @@
  *  Roborock Scheduler Display Tile (Child Device Component)
  *
  *  v. 2.41 - 11/08/26 - Added historyList attribute + addHistoryEvent command + historySize preference
+ *  v. 3.0  - 11/15/26 - Use settings.historySize; replace() instead of regex replaceAll();
+ *                       setAppFrame only sends an event when the HTML changed; history timestamps use hub time zone
  */
 metadata {
     definition (name: "Roborock Scheduler Display Tile", namespace: "Hubitat", author: "Chris Burgess") {
@@ -41,21 +43,17 @@ def installed() {
     log.info "Roborock Display Tile Component initialized."
     sendEvent(name: "numberOfButtons", value: 1000)
     setAppFrame()
-    if (!state.historyList) state.historyList = []
-    sendEvent(name: "historyList", value: renderHistoryHtml(state.historyList))
+    if (state.historyList == null) state.historyList = []
+    sendEvent(name: "historyList", value: renderHistoryHtml(state.historyList as List))
 }
 
 def updated() {
     setAppFrame()
-    // Re-trim history in case size preference shrank
-    if (state.historyList) {
-        int maxSize = getHistoryMaxSize()
-        List trimmed = state.historyList.take(maxSize)
-        state.historyList = trimmed
-        sendEvent(name: "historyList", value: renderHistoryHtml(trimmed))
-    } else {
-        sendEvent(name: "historyList", value: renderHistoryHtml([]))
-    }
+    // Re-trim history in case the size preference shrank
+    List current = (state.historyList ?: []) as List
+    List trimmed = current.take(getHistoryMaxSize())
+    state.historyList = trimmed
+    sendEvent(name: "historyList", value: renderHistoryHtml(trimmed))
 }
 
 def push(buttonNumber) {
@@ -95,13 +93,11 @@ def addHistoryEvent(String roomName, String status) {
         return
     }
 
-    if (state.historyList == null) state.historyList = []
-
     int maxSize = getHistoryMaxSize()
-    String timestamp = new Date().format("MMM d, h:mm a")
+    String timestamp = new Date().format("MMM d, h:mm a", location.timeZone)
     String entry = "${timestamp} - ${roomName} ${s}"
 
-    List newList = [entry] + (state.historyList as List)
+    List newList = [entry] + ((state.historyList ?: []) as List)
     if (newList.size() > maxSize) {
         newList = newList.take(maxSize)
     }
@@ -118,9 +114,8 @@ def clearHistory() {
 int getHistoryMaxSize() {
     int size = 10
     try {
-        def v = device.latestSetting("historySize")
-        if (v != null) {
-            size = v.toString().toInteger()
+        if (settings.historySize != null) {
+            size = settings.historySize.toString().toInteger()
         }
     } catch (Exception e) {
         size = 10
@@ -138,8 +133,8 @@ String renderHistoryHtml(List entries) {
     sb.append("<div style='font-size:12px; font-family:sans-serif; padding:2px; line-height:1.6;'>")
     entries.eachWithIndex { e, idx ->
         if (idx > 0) sb.append("<br>")
-        String entryText = (e?.toString() ?: '')
-        entryText = entryText.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        // plain replace(): no regex compile on every call
+        String entryText = (e?.toString() ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
         sb.append(entryText)
     }
     sb.append("</div>")
@@ -156,7 +151,11 @@ def setAppFrame() {
     def appId = device.getParentAppId() ?: parent?.id
     if (hubIP && appId) {
         def url = "http://${hubIP}/installedapp/configure/${appId}/mainPage"
-        sendEvent(name: "dashboardSettings", value: getAppButton(url))
+        String html = getAppButton(url)
+        // Skip the event if the dashboard attribute already holds this exact HTML
+        if (device.currentValue("dashboardSettings") != html) {
+            sendEvent(name: "dashboardSettings", value: html)
+        }
     }
 }
 

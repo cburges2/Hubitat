@@ -67,10 +67,61 @@ Version History:
  *  v. 2.40 - 11/05/26 - Detect authorization errors; preserve room config; purple light; recover on healthStatus=online 
  *  v. 2.41 - 11/08/26 - Room history tracking (started/completed/canceled) sent to display tile
  *  v. 2.42 - 11/11/26 - Fix light staying blue after clear: reliable off() + delayed error reconciliation
+ *  v. 2.43 - 11/15/26 - Exclude transient errors (wifi offline etc.); fix state map remove persistence
+ Claude AI Version History:
+ *  v. 3.0 - 11/15/26 - Efficiency / stability refactor:
+ *      - runIn jobs for sequences now use overwrite:false plus a per-run token, so concurrent sequences no longer cancel each other
+ *        and stale jobs from an aborted/finished run are ignored
+ *      - Periodic "every X days" now counts days since last run (no longer resets at month boundaries)
+ *      - All state maps use String keys and copy->modify->reassign; sequence state saved through helpers
+ *      - Room matrix no longer rebuilt on every page render (only when vac selection changes, on init, on 'rooms' change, on auth recovery)
+ *      - Light commands cached (only sent when the desired color/level changes)
+ *      - Vac lookup by device id map; error refresh limited to the vac that fired
+ *      - Lazy (closure) debug logging; debug defaults to off and auto-disables after 30 min
+ *      - Tile events only sent when value changed; smaller status HTML
+ *      - Attribute metadata cached; duplicate block-evaluation, room-sort and setting-cleanup code consolidated
+ *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
  **/
+
 
 import java.text.SimpleDateFormat
 import groovy.json.JsonSlurper
+import groovy.transform.Field
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+@Field static final List<String> NUMERIC_TYPES = ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]
+@Field static final List<String> DOCK_STATES = ["charging", "docked", "charging_complete"]
+@Field static final List<String> MOP_LEVELS = ["DEFAULT", "AUTO", "CUSTOM", "OFF", "LOW", "MEDIUM", "HIGH"]
+@Field static final List<String> CLEAR_ERROR_VALUES = ["", "0", "none", "no error", "no_error", "clear", "cleared", "ok", "normal", "false"]
+@Field static final List<String> TRANSIENT_ERROR_TEXT = [
+    "wifi offline", "wifi is offline", "wifi disconnected",
+    "offline", "network offline", "network error",
+    "connection lost", "connection error",
+    "not connected", "disconnected", "no connection"
+]
+@Field static final Map<String, Integer> LIGHT_PRIORITY = [off: 0, green: 1, yellow: 2, red: 3, blue: 4, purple: 5]
+@Field static final long ROOM_START_GRACE_MS = 60000L
+
+// Per-room blocking-device setting fields and their input types
+@Field static final Map<String, String> DELAY_FIELD_TYPES = [
+    delayDevice      : "capability.*",
+    delayEq          : "enum",
+    delayAttr        : "enum",
+    delayValueEnum   : "enum",
+    delayValueNumber : "number",
+    delayValueString : "string",
+    delayNumOp       : "enum"
+]
+@Field static final List<String> VAC_SETTING_SUFFIXES = [
+    "", "AutoEmpty", "BinSqrFeet", "Light", "LightLevel",
+    "LightHueGreen", "LightHueYellow", "LightHueRed", "LightHueBlue", "LightHuePurple"
+]
+@Field static final List<String> SEQ_SETTING_PREFIXES = [
+    "seqEnabled", "seqName", "seqTime", "seqUsePeriodic", "seqPeriodicDays", "seqDays", "seqRooms", "seqDelayAfter"
+]
 
 definition (
     name: "Roborock Sequence Scheduler",
@@ -90,10 +141,17 @@ preferences {
 // Logging & Helpers
 // ---------------------------------------------------------------------------
 
-void logDebug(String msg) {
+// Lazy logging: the message closure is only evaluated when debug logging is on.
+// Usage: logDebug { "text ${var}" }
+void logDebug(Closure msg) {
     if (settings?.logEnable) {
-        log.info "RR-Scheduler: ${msg}"
+        log.debug "RR-Scheduler: ${msg()}"
     }
+}
+
+void logsOff() {
+    log.info "RR-Scheduler: debug logging disabled automatically"
+    app.updateSetting("logEnable", [type: "bool", value: false])
 }
 
 String getSeqName(int seqIdx) {
@@ -150,10 +208,7 @@ Date parseTimeInput(timeInput) {
 
 boolean isClearErrorValue(String val) {
     if (val == null) return true
-    String v = val.trim().toLowerCase()
-    if (v == "") return true
-    if (v in ["0", "none", "no error", "no_error", "clear", "cleared", "ok", "normal", "false"]) return true
-    return false
+    return CLEAR_ERROR_VALUES.contains(val.trim().toLowerCase())
 }
 
 boolean isAuthErrorValue(String val) {
@@ -161,6 +216,19 @@ boolean isAuthErrorValue(String val) {
     String lower = val.trim().toLowerCase()
     if (lower == "") return false
     return lower.contains("authoriz") || (lower.contains("auth") && lower.contains("error"))
+}
+
+boolean isTransientError(String val) {
+    if (val == null) return false
+    String lower = val.trim().toLowerCase()
+    if (lower == "") return false
+    return TRANSIENT_ERROR_TEXT.any { lower.contains(it) }
+}
+
+boolean isWaterError(String val) {
+    if (!val) return false
+    String lower = val.toLowerCase()
+    return lower.contains("water") && (lower.contains("empty") || lower.contains("full") || lower.contains("shortage"))
 }
 
 int getHueSafe(String key, int defaultHue) {
@@ -174,13 +242,149 @@ int getHueSafe(String key, int defaultHue) {
     }
 }
 
+// Whole days since epoch in the hub's local time zone
+long localEpochDay() {
+    long nowMs = now()
+    long offset = location.timeZone.getOffset(nowMs)
+    return (nowMs + offset).intdiv(86400000L)
+}
+
+// ---- state helpers (copy -> modify -> reassign so changes always persist) ----
+
+Map getRoomMatrix() {
+    return (state.globalRoomMatrix ?: [:]) as Map
+}
+
+Map getActiveSequences() {
+    return (state.activeSequences ?: [:]) as Map
+}
+
+void putActiveSequence(String seqKey, Map seqState) {
+    Map m = new HashMap(getActiveSequences())
+    m[seqKey] = seqState
+    state.activeSequences = m
+}
+
+void removeActiveSequence(String seqKey) {
+    Map m = new HashMap(getActiveSequences())
+    m.remove(seqKey)
+    state.activeSequences = m
+}
+
+// Room data for the step a running sequence is currently on (null if none)
+Map getCurrentRoomData(Map seqState) {
+    if (!seqState?.running) return null
+    int step = (seqState.step ?: 0) as int
+    List rooms = (seqState.rooms ?: []) as List
+    if (step < 1 || step > rooms.size()) return null
+    return getRoomMatrix()[rooms[step - 1].toString()] as Map
+}
+
+def getTile() {
+    return getChildDevice("rr_scheduler_child_" + app.id)
+}
+
+void buildVacIdxMap() {
+    Map idxById = [:]
+    int numVacs = (settings["numVacs"] ?: 0) as int
+    for (int i = 1; i <= numVacs; i++) {
+        def v = settings?."vac${i}"
+        if (v) idxById[v.id.toString()] = i
+    }
+    state.vacIdxById = idxById
+}
+
+// Vac index (1..n) for an event's device, or -1
+int getVacIdx(evt) {
+    String id = (evt.deviceId ?: evt.getDevice()?.getId())?.toString()
+    if (!id) return -1
+    if (!state.vacIdxById) buildVacIdxMap()
+    def idx = (state.vacIdxById as Map)[id]
+    return (idx != null) ? (idx as int) : -1
+}
+
+List<String> getSortedRooms(int s) {
+    List rooms = normalizeToList(settings["seqRooms_${s}"])
+    List<Map> objs = []
+    rooms.eachWithIndex { code, idx ->
+        int orderNum = idx + 1
+        def orderVal = settings["seq_${s}_order_${code}"]
+        if (orderVal != null) {
+            try { orderNum = orderVal.toString().toInteger() } catch (Exception e) { }
+        }
+        objs << [code: code.toString(), order: orderNum, origIdx: idx]
+    }
+    objs.sort { a, b -> (a.order == b.order) ? (a.origIdx <=> b.origIdx) : (a.order <=> b.order) }
+    return objs.collect { it.code as String }
+}
+
+String roomDelaySettingName(int s, String roomCode, String field, int i) {
+    String suffix = (i == 1) ? "" : "_${i}"
+    return "seq_${s}_${field}${suffix}_${roomCode}".toString()
+}
+
+// Cached attribute metadata (numeric? enum?) so evaluations don't re-query the device
+Map getAttrMeta(dev, String attr) {
+    String ck = "${dev.id}:${attr}".toString()
+    Map cache = (state.attrMetaCache ?: [:]) as Map
+    Map hit = cache[ck] as Map
+    if (hit) return hit
+
+    def meta = dev.getSupportedAttributes()?.find { it.getName() == attr }
+    if (!meta) return null
+    def vals = meta.getValues()
+    String dt = meta.dataType?.toString()?.toUpperCase() ?: "STRING"
+    Map out = [hasEnum: (vals && vals.size() > 0), numeric: NUMERIC_TYPES.contains(dt)]
+
+    Map nc = new HashMap(cache)
+    nc[ck] = out
+    state.attrMetaCache = nc
+    return out
+}
+
+// One getSupportedAttributes() call per device per page render
+Map getAttrInfo(dev, String selectedAttr) {
+    def supported = dev.getSupportedAttributes() ?: []
+    List<String> names = supported.collect { it.getName() as String }.unique().sort()
+    Map info = [names: names, hasEnum: false, enumVals: [], numeric: false]
+    if (selectedAttr && names.contains(selectedAttr)) {
+        def meta = supported.find { it.getName() == selectedAttr }
+        if (meta) {
+            def vals = meta.getValues()
+            String dt = meta.dataType?.toString()?.toUpperCase() ?: "STRING"
+            if (vals && vals.size() > 0) {
+                info.hasEnum = true
+                info.enumVals = vals.collect { it.toString() }.sort()
+            } else if (NUMERIC_TYPES.contains(dt)) {
+                info.numeric = true
+            }
+        }
+    }
+    return info
+}
+
+void announce(spk, String msg) {
+    String command = (settings.echoCommand ?: "speak").toString().trim().toLowerCase()
+    logDebug { "SPEECH: Announcing to ${spk.displayName}: '${msg}' (command: ${command})" }
+    try {
+        if (command == "speakmessage") spk.speakMessage(msg) else spk.speak(msg)
+    } catch (Exception e) {
+        log.error "Speech failed on ${spk.displayName}: ${e.message}"
+    }
+}
+
 // ---------------------------------------------------------------------------
 // UI Sections
 // ---------------------------------------------------------------------------
 
 def mainPage() {
-    def numVacs = (settings["numVacs"] ?: 0) as int
-    app.updateSetting("numVacs", [type: "number", value: numVacs])
+    int numVacs = (settings["numVacs"] ?: 0) as int
+    if (settings["numVacs"] == null) {
+        app.updateSetting("numVacs", [type: "number", value: 0])
+    }
+
+    // Cheap: only rebuilds when the vac selection changed
+    ensureRoomMatrix(numVacs)
 
     dynamicPage(
         name: "mainPage",
@@ -193,11 +397,10 @@ def mainPage() {
         }
 
         section("Diagnostics") {
-            input (name: "logEnable", type: "bool", title: "Enable debug logging", defaultValue: true, submitOnChange: true)
+            input (name: "logEnable", type: "bool", title: "Enable debug logging (auto-disables after 30 minutes)", defaultValue: false, submitOnChange: true)
         }
 
         buildVacuumSetupSection(numVacs)
-        buildGlobalMatrixEngine(numVacs)
         buildSpeechSetupSection()
         buildErrorAlertSection()
         buildDelayEngineSection()
@@ -241,13 +444,26 @@ void buildVacuumSetupSection(int numVacs) {
     }
 }
 
-void buildGlobalMatrixEngine(int numVacs) {
-    def numChosen = 0
-    if (numVacs > 0) {
-        for (int i = 1; i <= numVacs; i++) {
-            if (settings?."vac${i}") { numChosen++ }
-        }
+// Called from mainPage: rebuild only if the set of selected vacuums changed (or matrix is empty)
+void ensureRoomMatrix(int numVacs) {
+    String sig = "${numVacs}:"
+    for (int i = 1; i <= numVacs; i++) {
+        sig += "${settings?."vac${i}"?.id ?: '-'},"
     }
+    if (state.matrixSig != sig || !state.globalRoomMatrix) {
+        buildGlobalMatrixEngine(numVacs)
+    }
+}
+
+void buildGlobalMatrixEngine(int numVacs) {
+    String sig = "${numVacs}:"
+    int numChosen = 0
+    for (int i = 1; i <= numVacs; i++) {
+        def v = settings?."vac${i}"
+        sig += "${v?.id ?: '-'},"
+        if (v) numChosen++
+    }
+    state.matrixSig = sig
 
     if (numVacs <= 0 || numChosen != numVacs) {
         state.globalRoomMatrix = [:]
@@ -256,8 +472,9 @@ void buildGlobalMatrixEngine(int numVacs) {
     }
 
     Map authErrs = (state.authErrored ?: [:]) as Map
+    Map oldMatrix = getRoomMatrix()
     Map tempMatrix = [:]
-    String keyString = ""
+    StringBuilder keyString = new StringBuilder()
     int maxButton = 0
 
     for (int i = 1; i <= numVacs; i++) {
@@ -269,22 +486,22 @@ void buildGlobalMatrixEngine(int numVacs) {
 
         if (authError) {
             int preserved = 0
-            state.globalRoomMatrix?.each { key, data ->
+            oldMatrix.each { key, data ->
                 if (data?.vacuumIndex == i) {
                     tempMatrix[key] = data
                     int bc = (data.buttonCode ?: 0) as int
                     if (bc > maxButton) maxButton = bc
-                    keyString += "${bc}: ${data.roomName} (${data.vacLabel})<br>"
+                    keyString.append("${bc}: ${data.roomName} (${data.vacLabel})<br>")
                     preserved++
                 }
             }
-            logDebug "buildGlobalMatrixEngine: preserved ${preserved} rooms for auth-errored vac ${i}"
+            logDebug { "buildGlobalMatrixEngine: preserved ${preserved} rooms for auth-errored vac ${i}" }
             continue
         }
 
         def roomsRaw = vac.currentValue("rooms")
         if (!roomsRaw) {
-            logDebug "Vac${i} has no 'rooms' attribute (not auth-errored; will skip)"
+            logDebug { "Vac${i} has no 'rooms' attribute (not auth-errored; will skip)" }
             continue
         }
 
@@ -311,20 +528,36 @@ void buildGlobalMatrixEngine(int numVacs) {
                 nativeRoomId  : nativeKey.toString(),
                 vacLabel      : vacLabel
             ]
-            keyString += "${buttonCode}: ${roomName} (${vacLabel})<br>"
+            keyString.append("${buttonCode}: ${roomName} (${vacLabel})<br>")
         }
     }
 
     state.globalRoomMatrix = tempMatrix
     state.maxButtonCode = maxButton
 
-    def childDevice = getChildDevice("rr_scheduler_child_" + app.id)
-    if (childDevice) {
-        childDevice.sendEvent(name: "roomKey", value: keyString)
-        if (maxButton > 0) {
-            childDevice.sendEvent(name: "numberOfButtons", value: maxButton + 10)
+    // Only talk to the tile if the key text actually changed
+    String keyText = keyString.toString()
+    if (state.lastRoomKey != keyText) {
+        def tile = getTile()
+        if (tile) {
+            tile.sendEvent(name: "roomKey", value: keyText)
+            if (maxButton > 0) {
+                tile.sendEvent(name: "numberOfButtons", value: maxButton + 10)
+            }
+            state.lastRoomKey = keyText
         }
     }
+}
+
+// Debounced rebuild when a vac's 'rooms' attribute changes
+void roomsChangedHandler(evt) {
+    logDebug { "ROOMS-EVT: rooms attribute changed on ${evt.displayName}; rebuilding matrix shortly" }
+    runIn(5, "rebuildMatrixAndLists")
+}
+
+void rebuildMatrixAndLists() {
+    buildGlobalMatrixEngine((settings["numVacs"] ?: 0) as int)
+    compileAndPublishSequenceList()
 }
 
 void buildSpeechSetupSection() {
@@ -342,7 +575,7 @@ void buildErrorAlertSection() {
 }
 
 void buildDelayEngineSection() {
-    if (!state.globalRoomMatrix || state.globalRoomMatrix.size() <= 0) { return }
+    if (getRoomMatrix().size() <= 0) { return }
 
     section("Delay Engine") {
         paragraph "Delay devices, attributes, and trigger values are configured per-room and per-sequence below."
@@ -353,14 +586,17 @@ void buildDelayEngineSection() {
 }
 
 void buildSequenceConfigSection() {
-    if (!state.globalRoomMatrix || state.globalRoomMatrix.size() <= 0) { return }
+    Map matrix = getRoomMatrix()
+    if (matrix.size() <= 0) { return }
 
     section("Sequences Configuration") {
-        def numSequences = (settings["numSequences"] ?: 1) as int
-        app.updateSetting("numSequences", [type: "number", value: numSequences])
+        int numSequences = (settings["numSequences"] ?: 1) as int
+        if (settings["numSequences"] == null) {
+            app.updateSetting("numSequences", [type: "number", value: 1])
+        }
 
         Map roomOptions = [:]
-        state.globalRoomMatrix.each { codeKey, data ->
+        matrix.each { codeKey, data ->
             roomOptions[codeKey] = "${data.roomName} (${data.vacLabel})"
         }
 
@@ -397,12 +633,12 @@ void buildSequenceConfigSection() {
                 }
 
                 selectedRooms.eachWithIndex { roomCode, idx ->
-                    Map roomMeta = state.globalRoomMatrix[roomCode.toString()]
+                    Map roomMeta = matrix[roomCode.toString()] as Map
                     if (roomMeta) {
                         paragraph "<div style='border-top: 1px dotted #aaa; margin-top: 15px; padding-top: 10px;'><b style='font-size:16px; color:#333;'>Room: ${roomMeta.roomName} (${roomMeta.vacLabel})</b></div>"
 
                         input(name: "seq_${s}_order_${roomCode}", type: "enum", title: "Clean Order", options: orderOptions, defaultValue: "${idx + 1}", width: 2)
-                        input (name: "seq_${s}_mop_${roomCode}", type: "enum", title: "Mop Level", options: ["DEFAULT", "AUTO", "CUSTOM", "OFF", "LOW", "MEDIUM", "HIGH"], defaultValue: "DEFAULT", width: 3)
+                        input (name: "seq_${s}_mop_${roomCode}", type: "enum", title: "Mop Level", options: MOP_LEVELS, defaultValue: "DEFAULT", width: 3)
                         input (name: "seq_${s}_speechDevice_${roomCode}", type: "capability.speechSynthesis", title: "Speaker (empty = silent)", width: 7)
 
                         buildRoomDelayInputs(s, roomCode.toString(), roomMeta)
@@ -420,30 +656,20 @@ void buildSequenceConfigSection() {
                     input(name: "seq_${s}_seqDelayEq", type: "enum", title: "Delay cleaning if", options: ["=", "!="], defaultValue: "=", width: 2, submitOnChange: true)
                     def seqDelayDev = firstOrNull(settings["seq_${s}_seqDelayDevice"])
                     if (seqDelayDev) {
-                        List<String> seqAttrs = []
-                        seqDelayDev.getSupportedAttributes()?.each { attr ->
-                            String n = attr.getName()
-                            if (!seqAttrs.contains(n)) seqAttrs << n
-                        }
-                        seqAttrs.sort()
+                        String currentSeqAttr = settings["seq_${s}_seqDelayAttr"]?.toString()
+                        Map info = getAttrInfo(seqDelayDev, currentSeqAttr)
+                        List<String> seqAttrs = info.names as List<String>
                         if (seqAttrs.size() > 0) {
                             input(name: "seq_${s}_seqDelayAttr", type: "enum", title: "Attribute to Monitor", options: seqAttrs, width: 6, submitOnChange: true)
-                            
-                            String currentSeqAttr = settings["seq_${s}_seqDelayAttr"]?.toString()
+
                             if (currentSeqAttr && seqAttrs.contains(currentSeqAttr)) {
-                                def metaAttr = seqDelayDev.getSupportedAttributes()?.find { it.getName() == currentSeqAttr }
-                                if (metaAttr) {
-                                    String dt = metaAttr.dataType?.toUpperCase() ?: "STRING"
-                                    def vals = metaAttr.getValues()
-                                    if (vals && vals.size() > 0) {
-                                        List enumVals = vals.collect { it.toString() }.sort()
-                                        input(name: "seq_${s}_seqDelayValueEnum", type: "enum", title: "Attribute Value", options: enumVals, width: 6, submitOnChange: true)
-                                    } else if (dt in ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]) {
-                                        input(name: "seq_${s}_seqDelayNumOp", type: "enum", title: "Operator", options: ["=", ">", "<", "<=", ">="], defaultValue: "=", width: 2, submitOnChange: true)
-                                        input(name: "seq_${s}_seqDelayValueNumber", type: "number", title: "Value", width: 4, submitOnChange: true)
-                                    } else {
-                                        input(name: "seq_${s}_seqDelayValueString", type: "string", title: "Attribute Value", width: 6, submitOnChange: true)
-                                    }
+                                if (info.hasEnum) {
+                                    input(name: "seq_${s}_seqDelayValueEnum", type: "enum", title: "Attribute Value", options: info.enumVals, width: 6, submitOnChange: true)
+                                } else if (info.numeric) {
+                                    input(name: "seq_${s}_seqDelayNumOp", type: "enum", title: "Operator", options: ["=", ">", "<", "<=", ">="], defaultValue: "=", width: 2, submitOnChange: true)
+                                    input(name: "seq_${s}_seqDelayValueNumber", type: "number", title: "Value", width: 4, submitOnChange: true)
+                                } else {
+                                    input(name: "seq_${s}_seqDelayValueString", type: "string", title: "Attribute Value", width: 6, submitOnChange: true)
                                 }
                             }
                         } else {
@@ -471,14 +697,13 @@ void buildRoomDelayInputs(int s, String roomCode, Map roomMeta) {
     int count = (settings["seq_${s}_delayCount_${roomCode}"] ?: 1) as int
 
     for (int i = 1; i <= count; i++) {
-        String suffix = (i == 1) ? "" : "_${i}"
-        String devName    = "seq_${s}_delayDevice${suffix}_${roomCode}"
-        String eqName     = "seq_${s}_delayEq${suffix}_${roomCode}"
-        String attrName   = "seq_${s}_delayAttr${suffix}_${roomCode}"
-        String enumName   = "seq_${s}_delayValueEnum${suffix}_${roomCode}"
-        String numName    = "seq_${s}_delayValueNumber${suffix}_${roomCode}"
-        String strName    = "seq_${s}_delayValueString${suffix}_${roomCode}"
-        String opName     = "seq_${s}_delayNumOp${suffix}_${roomCode}"
+        String devName    = roomDelaySettingName(s, roomCode, "delayDevice", i)
+        String eqName     = roomDelaySettingName(s, roomCode, "delayEq", i)
+        String attrName   = roomDelaySettingName(s, roomCode, "delayAttr", i)
+        String enumName   = roomDelaySettingName(s, roomCode, "delayValueEnum", i)
+        String numName    = roomDelaySettingName(s, roomCode, "delayValueNumber", i)
+        String strName    = roomDelaySettingName(s, roomCode, "delayValueString", i)
+        String opName     = roomDelaySettingName(s, roomCode, "delayNumOp", i)
 
         if (!settings[eqName]) app.updateSetting(eqName, [type: "enum", value: "="])
 
@@ -493,19 +718,15 @@ void buildRoomDelayInputs(int s, String roomCode, Map roomMeta) {
 
         def delayDev = firstOrNull(settings[devName])
         if (delayDev) {
-            List<String> attrs = []
-            delayDev.getSupportedAttributes()?.each { attr ->
-                String n = attr.getName()
-                if (!attrs.contains(n)) attrs << n
-            }
-            attrs.sort()
+            String savedAttr = settings[attrName]?.toString()
+            Map info = getAttrInfo(delayDev, savedAttr)
+            List<String> attrs = info.names as List<String>
 
             if (attrs.size() == 0) {
                 paragraph "<span style='color:#b00;'>⚠ ${delayDev.displayName} has no supported attributes.</span>"
                 continue
             }
 
-            String savedAttr = settings[attrName]?.toString()
             if (savedAttr && !attrs.contains(savedAttr)) {
                 paragraph "<span style='color:#b00;'>⚠ Previously selected attribute '${savedAttr}' is not on ${delayDev.displayName}. Please re-select.</span>"
             }
@@ -513,18 +734,11 @@ void buildRoomDelayInputs(int s, String roomCode, Map roomMeta) {
             input (name: attrName, type: "enum", title: "Attribute to Monitor", options: attrs, width: 4, submitOnChange: true)
             input (name: eqName, type: "enum", title: "Delay cleaning if", options: ["=", "!="], defaultValue: "=", width: 3, submitOnChange: true)
 
-            String currentAttr = settings[attrName]?.toString()
-            if (!currentAttr || !attrs.contains(currentAttr)) { continue }
+            if (!savedAttr || !attrs.contains(savedAttr)) { continue }
 
-            def metaAttr = delayDev.getSupportedAttributes()?.find { it.getName() == currentAttr }
-            if (!metaAttr) { continue }
-            String dt = metaAttr.dataType?.toUpperCase() ?: "STRING"
-            def vals = metaAttr.getValues()
-
-            if (vals && vals.size() > 0) {
-                List enumVals = vals.collect { it.toString() }.sort()
-                input (name: enumName, type: "enum", title: "Attribute Value", options: enumVals, width: 5, submitOnChange: true)
-            } else if (dt in ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]) {
+            if (info.hasEnum) {
+                input (name: enumName, type: "enum", title: "Attribute Value", options: info.enumVals, width: 5, submitOnChange: true)
+            } else if (info.numeric) {
                 input (name: opName, type: "enum", title: "Operator", options: ["=", ">", "<", "<=", ">="], defaultValue: "=", width: 2, submitOnChange: true)
                 input (name: numName, type: "number", title: "Value", width: 3, submitOnChange: true)
             } else {
@@ -539,19 +753,20 @@ void buildRoomDelayInputs(int s, String roomCode, Map roomMeta) {
 }
 
 void buildInstantMopOverrideSection() {
-    if (!state.globalRoomMatrix || state.globalRoomMatrix.size() <= 0) { return }
+    Map matrix = getRoomMatrix()
+    if (matrix.size() <= 0) { return }
 
     section("Instant Clean - Mop & Speaker Overrides") {
         paragraph "Per-room mop level and speaker for instant-push dashboard buttons. Leave speaker blank for silent."
-        state.globalRoomMatrix.each { codeKey, data ->
-            input (name: "instantMop_${data.buttonCode}", type: "enum", title: "Mop Level [Code ${data.buttonCode}: ${data.roomName}]", options: ["DEFAULT", "AUTO", "CUSTOM", "OFF", "LOW", "MEDIUM", "HIGH"], defaultValue: "DEFAULT", width: 6)
+        matrix.each { codeKey, data ->
+            input (name: "instantMop_${data.buttonCode}", type: "enum", title: "Mop Level [Code ${data.buttonCode}: ${data.roomName}]", options: MOP_LEVELS, defaultValue: "DEFAULT", width: 6)
             input (name: "instantSpeech_${data.buttonCode}", type: "capability.speechSynthesis", title: "Speaker [Code ${data.buttonCode}: ${data.roomName}]", width: 6)
         }
     }
 }
 
 void buildDashboardTileSection() {
-    if (!state.globalRoomMatrix || state.globalRoomMatrix.size() <= 0) { return }
+    if (getRoomMatrix().size() <= 0) { return }
     section("Dashboard Tile") {
         input (name: "createChildDevice", type: "bool", title: "Create Status Tile?", defaultValue: false, submitOnChange: true)
     }
@@ -561,8 +776,26 @@ void buildDashboardTileSection() {
 // Button handler / Lifecycle
 // ---------------------------------------------------------------------------
 
+// Copy one room-delay setting to another slot (used when removing a blocking device)
+void copySetting(String src, String dst, String type) {
+    def v = settings[src]
+    if (v == null) {
+        app.removeSetting(dst)
+    } else {
+        app.updateSetting(dst, [type: type, value: v])
+    }
+}
+
+void removeSequenceSettings(int s) {
+    List<String> exact = SEQ_SETTING_PREFIXES.collect { "${it}_${s}".toString() }
+    String prefix = "seq_${s}_"
+    settings.keySet().toList().findAll { String k -> k.startsWith(prefix) || exact.contains(k) }.each { String k ->
+        app.removeSetting(k)
+    }
+}
+
 def appButtonHandler(String buttonName) {
-    logDebug "APP BUTTON PUSHED: ${buttonName}"
+    logDebug { "APP BUTTON PUSHED: ${buttonName}" }
     
     if (buttonName.startsWith("addRoomDelay_")) {
         def parts = buttonName.split("_")
@@ -582,26 +815,17 @@ def appButtonHandler(String buttonName) {
         String countKey = "seq_${s}_delayCount_${roomCode}"
         int count = (settings[countKey] ?: 1) as int
         
+        // Shift everything above the removed slot down by one
         for (int j = idx; j < count; j++) {
-            String suffixA = (j == 1) ? "" : "_${j}"
-            String suffixB = (j + 1 == 1) ? "" : "_${j + 1}"
-            app.updateSetting("seq_${s}_delayDevice${suffixA}_${roomCode}", [type: "capability.*", value: settings["seq_${s}_delayDevice${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayEq${suffixA}_${roomCode}", [type: "enum", value: settings["seq_${s}_delayEq${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayAttr${suffixA}_${roomCode}", [type: "enum", value: settings["seq_${s}_delayAttr${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayValueEnum${suffixA}_${roomCode}", [type: "enum", value: settings["seq_${s}_delayValueEnum${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayValueNumber${suffixA}_${roomCode}", [type: "number", value: settings["seq_${s}_delayValueNumber${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayValueString${suffixA}_${roomCode}", [type: "string", value: settings["seq_${s}_delayValueString${suffixB}_${roomCode}"]])
-            app.updateSetting("seq_${s}_delayNumOp${suffixA}_${roomCode}", [type: "enum", value: settings["seq_${s}_delayNumOp${suffixB}_${roomCode}"]])
+            DELAY_FIELD_TYPES.each { String field, String type ->
+                copySetting(roomDelaySettingName(s, roomCode, field, j + 1),
+                            roomDelaySettingName(s, roomCode, field, j), type)
+            }
         }
-        
-        String lastSuffix = (count == 1) ? "" : "_${count}"
-        app.removeSetting("seq_${s}_delayDevice${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayEq${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayAttr${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayValueEnum${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayValueNumber${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayValueString${lastSuffix}_${roomCode}")
-        app.removeSetting("seq_${s}_delayNumOp${lastSuffix}_${roomCode}")
+        // Clear the now-unused last slot
+        DELAY_FIELD_TYPES.keySet().each { String field ->
+            app.removeSetting(roomDelaySettingName(s, roomCode, field, count))
+        }
         
         app.updateSetting(countKey, [type: "number", value: count - 1])
         return
@@ -614,16 +838,7 @@ def appButtonHandler(String buttonName) {
         case "RemoveVac":
             int vCur = (settings["numVacs"] ?: 0) as int
             if (vCur > 0) {
-                app.removeSetting("vac${vCur}")
-                app.removeSetting("vac${vCur}AutoEmpty")
-                app.removeSetting("vac${vCur}BinSqrFeet")
-                app.removeSetting("vac${vCur}Light")
-                app.removeSetting("vac${vCur}LightLevel")
-                app.removeSetting("vac${vCur}LightHueGreen")
-                app.removeSetting("vac${vCur}LightHueYellow")
-                app.removeSetting("vac${vCur}LightHueRed")
-                app.removeSetting("vac${vCur}LightHueBlue")
-                app.removeSetting("vac${vCur}LightHuePurple")
+                VAC_SETTING_SUFFIXES.each { String suffix -> app.removeSetting("vac${vCur}${suffix}") }
                 app.updateSetting("numVacs", [type: "number", value: vCur - 1])
             }
             break
@@ -633,66 +848,7 @@ def appButtonHandler(String buttonName) {
         case "removeSeq":
             int sCur = (settings["numSequences"] ?: 1) as int
             if (sCur > 1) {
-                app.removeSetting("seqEnabled_${sCur}")
-                app.removeSetting("seqName_${sCur}")
-                app.removeSetting("seqTime_${sCur}")
-                app.removeSetting("seqUsePeriodic_${sCur}")
-                app.removeSetting("seqPeriodicDays_${sCur}")
-                app.removeSetting("seqDays_${sCur}")
-                app.removeSetting("seqRooms_${sCur}")
-                app.removeSetting("seqDelayAfter_${sCur}")
-                app.removeSetting("seq_${sCur}_seqDelayEnable")
-                app.removeSetting("seq_${sCur}_seqDelayDevice")
-                app.removeSetting("seq_${sCur}_seqDelayEq")
-                app.removeSetting("seq_${sCur}_seqDelayAttr")
-                app.removeSetting("seq_${sCur}_seqDelayValueEnum")
-                app.removeSetting("seq_${sCur}_seqDelayValueNumber")
-                app.removeSetting("seq_${sCur}_seqDelayValueString")
-                app.removeSetting("seq_${sCur}_seqDelayNumOp")
-                if (state.globalRoomMatrix) {
-                    state.globalRoomMatrix.each { codeKey, data ->
-                        app.removeSetting("seq_${sCur}_order_${codeKey}")
-                        app.removeSetting("seq_${sCur}_mop_${codeKey}")
-                        app.removeSetting("seq_${sCur}_speechDevice_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEnable_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayCount_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayDevice_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayDevice_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayDevice_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayDevice_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayDevice_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEq_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEq_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEq_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEq_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayEq_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayAttr_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayAttr_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayAttr_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayAttr_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayAttr_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueEnum_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueEnum_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueEnum_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueEnum_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueEnum_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueNumber_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueNumber_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueNumber_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueNumber_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueNumber_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueString_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueString_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueString_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueString_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayValueString_5_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayNumOp_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayNumOp_2_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayNumOp_3_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayNumOp_4_${codeKey}")
-                        app.removeSetting("seq_${sCur}_delayNumOp_5_${codeKey}")
-                    }
-                }
+                removeSequenceSettings(sCur)
                 app.updateSetting("numSequences", [type: "number", value: sCur - 1])
             }
             break
@@ -700,59 +856,57 @@ def appButtonHandler(String buttonName) {
 }
 
 def installed() { initialize() }
-def updated() { initialize() }
+
+def updated() {
+    initialize()
+    // Must be scheduled after initialize(), which calls unschedule()
+    if (settings.logEnable) runIn(1800, "logsOff")
+}
 
 def initialize() {
-    logDebug "Initializing app..."
+    logDebug { "Initializing app..." }
     unschedule()
     unsubscribe()
 
     state.activeSequences = [:]
+    state.attrMetaCache = [:]
+    state.lastLight = [:]
+    state.lastStatusMsg = null
     if (state.lastErrorAnnounce == null) state.lastErrorAnnounce = [:]
     if (state.sentVacLists == null) state.sentVacLists = [:]
     if (state.sentBinPercents == null) state.sentBinPercents = [:]
     if (state.authErrored == null) state.authErrored = [:]
+    if (state.lastPeriodicRun == null) state.lastPeriodicRun = [:]
 
-    Map authErrs = (state.authErrored ?: [:]) as Map
+    Map authErrs = new HashMap((state.authErrored ?: [:]) as Map)
+    Map idxById = [:]
 
     int numVacs = (settings["numVacs"] ?: 0) as int
-    if (numVacs > 0) {
-        for (int i = 1; i <= numVacs; i++) {
-            if (state."vac${i}TotalSqFt" == null) state."vac${i}TotalSqFt" = 0
-            if (state."vac${i}Errors" == null) state."vac${i}Errors" = [:]
-            
-            def vacDevice = settings?."vac${i}"
-            if (vacDevice) {
-                subscribe(vacDevice, "state", "vacuumStateHandler")
-                try {
-                    subscribe(vacDevice, "error", "vacuumErrorHandler")
-                    logDebug "Subscribed to 'error' on ${vacDevice.displayName}"
-                } catch (Exception e) {
-                    logDebug "Could not subscribe to 'error' on ${vacDevice.displayName}: ${e.message}"
-                }
-                try {
-                    subscribe(vacDevice, "dockError", "vacuumErrorHandler")
-                    logDebug "Subscribed to 'dockError' on ${vacDevice.displayName}"
-                } catch (Exception e) {
-                    logDebug "Could not subscribe to 'dockError' on ${vacDevice.displayName}: ${e.message}"
-                }
-                try {
-                    subscribe(vacDevice, "healthStatus", "healthStatusHandler")
-                    logDebug "Subscribed to 'healthStatus' on ${vacDevice.displayName}"
-                } catch (Exception e) {
-                    logDebug "Could not subscribe to 'healthStatus' on ${vacDevice.displayName}: ${e.message}"
-                }
+    for (int i = 1; i <= numVacs; i++) {
+        if (state."vac${i}TotalSqFt" == null) state."vac${i}TotalSqFt" = 0
+        if (state."vac${i}Errors" == null) state."vac${i}Errors" = [:]
+        
+        def vacDevice = settings?."vac${i}"
+        if (!vacDevice) continue
 
-                def currentState = vacDevice.currentValue("state")?.toString() ?: ""
-                if (isAuthErrorValue(currentState)) {
-                    authErrs["${i}"] = true
-                    logDebug "initialize: vac${i} ${vacDevice.displayName} currently in authorization-error state"
-                }
-            }
+        idxById[vacDevice.id.toString()] = i
+
+        subscribe(vacDevice, "state", "vacuumStateHandler")
+        subscribe(vacDevice, "error", "vacuumErrorHandler")
+        subscribe(vacDevice, "dockError", "vacuumErrorHandler")
+        subscribe(vacDevice, "healthStatus", "healthStatusHandler")
+        subscribe(vacDevice, "rooms", "roomsChangedHandler")
+
+        def currentState = vacDevice.currentValue("state")?.toString() ?: ""
+        if (isAuthErrorValue(currentState)) {
+            authErrs["${i}"] = true
+            logDebug { "initialize: vac${i} ${vacDevice.displayName} currently in authorization-error state" }
         }
     }
+    state.vacIdxById = idxById
     state.authErrored = authErrs
 
+    // Subscribe once per (attribute, device) for all blocking devices
     Map subsByAttr = [:]  
     int numSeqs = (settings["numSequences"] ?: 1) as int
     for (int s = 1; s <= numSeqs; s++) {
@@ -767,14 +921,12 @@ def initialize() {
             }
         }
 
-        List rooms = normalizeToList(settings["seqRooms_${s}"])
-        rooms.each { code ->
+        normalizeToList(settings["seqRooms_${s}"]).each { code ->
             if (!(settings["seq_${s}_delayEnable_${code}"] as Boolean)) return
             int count = (settings["seq_${s}_delayCount_${code}"] ?: 1) as int
             for (int i = 1; i <= count; i++) {
-                String suffix = (i == 1) ? "" : "_${i}"
-                def dev = firstOrNull(settings["seq_${s}_delayDevice${suffix}_${code}"])
-                String attr = settings["seq_${s}_delayAttr${suffix}_${code}"]?.toString()
+                def dev = firstOrNull(settings[roomDelaySettingName(s, code.toString(), "delayDevice", i)])
+                String attr = settings[roomDelaySettingName(s, code.toString(), "delayAttr", i)]?.toString()
                 if (dev && attr) {
                     if (!subsByAttr[attr]) subsByAttr[attr] = [:]
                     subsByAttr[attr][dev.id.toString()] = dev
@@ -794,7 +946,7 @@ def initialize() {
     refreshVacuumErrors()
     updateVisualLights()
 
-    logDebug "initialize() complete. Rooms in matrix: ${state.globalRoomMatrix?.size() ?: 0}"
+    logDebug { "initialize() complete. Rooms in matrix: ${getRoomMatrix().size()}" }
 }
 
 void manageChildDevice() {
@@ -808,8 +960,14 @@ void manageChildDevice() {
     }
     if (!wantDevice && !childDevice) { return }
 
+    // Tile is being created or deleted: forget what we last sent to it
+    state.lastRoomKey = null
+    state.lastStatusMsg = null
+    state.sentVacLists = [:]
+    state.sentBinPercents = [:]
+
     if (!wantDevice) {
-        logDebug "Deleting child device"
+        logDebug { "Deleting child device" }
         deleteChildDevice(childNetworkId)
         return
     }
@@ -817,7 +975,7 @@ void manageChildDevice() {
     Map childProperties = [:]
     childProperties.label = "Roborock Scheduler Tile"
     childProperties.isComponent = true
-    logDebug "Creating child device ${childNetworkId}"
+    logDebug { "Creating child device ${childNetworkId}" }
     def newDevice = addChildDevice("Hubitat", "Roborock Scheduler Display Tile", childNetworkId, null, childProperties)
     if (newDevice) newDevice.setAppFrame()
     updateDashboardHtml("Ready.")
@@ -828,7 +986,7 @@ void manageChildDevice() {
 // ---------------------------------------------------------------------------
 
 void addChildHistory(String roomName, String status) {
-    def childDevice = getChildDevice("rr_scheduler_child_" + app.id)
+    def childDevice = getTile()
     if (!childDevice) return
     try {
         childDevice.addHistoryEvent(roomName, status)
@@ -837,177 +995,190 @@ void addChildHistory(String roomName, String status) {
     }
 }
 
-void refreshVacuumErrors() {
+// Re-read error attributes from the driver. Pass a vac index to refresh only that vac.
+void refreshVacuumErrors(int onlyIdx = 0) {
     int numVacs = (settings["numVacs"] ?: 0) as int
     Map authErrs = (state.authErrored ?: [:]) as Map
-    for (int i = 1; i <= numVacs; i++) {
+    int from = (onlyIdx > 0) ? onlyIdx : 1
+    int to = (onlyIdx > 0) ? Math.min(onlyIdx, numVacs) : numVacs
+
+    for (int i = from; i <= to; i++) {
         if (authErrs["${i}"] == true) {
-            logDebug "refreshVacuumErrors: skipping auth-errored vac${i}"
+            logDebug { "refreshVacuumErrors: skipping auth-errored vac${i}" }
             continue
         }
         def vac = settings?."vac${i}"
         if (!vac) continue
 
-        if (state."vac${i}Errors" == null) state."vac${i}Errors" = [:]
+        String errVal = vac.currentValue("error")?.toString()?.trim() ?: ""
+        String dockErrVal = vac.currentValue("dockError")?.toString()?.trim() ?: ""
 
-        def errVal = vac.currentValue("error")?.toString()?.trim() ?: ""
-        def dockErrVal = vac.currentValue("dockError")?.toString()?.trim() ?: ""
+        logDebug { "refreshVacuumErrors: vac${i} (${vac.displayName}) error='${errVal}' dockError='${dockErrVal}'" }
 
-        logDebug "refreshVacuumErrors: vac${i} (${vac.displayName}) error='${errVal}' dockError='${dockErrVal}'"
+        Map oldMap = (state."vac${i}Errors" ?: [:]) as Map
+        Map m = [:]
+        if (!isClearErrorValue(errVal) && !isTransientError(errVal)) m["error"] = errVal
+        if (!isClearErrorValue(dockErrVal) && !isTransientError(dockErrVal)) m["dockError"] = dockErrVal
 
-        if (!isClearErrorValue(errVal)) {
-            state."vac${i}Errors"["error"] = errVal
-        } else {
-            state."vac${i}Errors".remove("error")
-        }
-
-        if (!isClearErrorValue(dockErrVal)) {
-            state."vac${i}Errors"["dockError"] = dockErrVal
-        } else {
-            state."vac${i}Errors".remove("dockError")
+        if (m != oldMap) {
+            state."vac${i}Errors" = m
         }
     }
 }
 
-void reconcileErrorState() {
-    logDebug "reconcileErrorState: re-reading driver error attributes to confirm clears"
+boolean anyVacErrors() {
+    int numVacs = (settings["numVacs"] ?: 0) as int
+    for (int i = 1; i <= numVacs; i++) {
+        if (((state."vac${i}Errors" ?: [:]) as Map).size() > 0) return true
+    }
+    return false
+}
+
+// Chained 5-minute reconciler while any error is present: catches a stuck error state
+// that no further events will fix. Also clears the light cache so the bulb self-heals.
+void safetyErrorReconcile() {
+    logDebug { "safetyErrorReconcile: re-reading driver errors" }
+    state.lastLight = [:]
     refreshVacuumErrors()
     updateVisualLights()
+
+    if (anyVacErrors()) {
+        logDebug { "safetyErrorReconcile: errors still present, next pass in 5 min" }
+        runIn(300, "safetyErrorReconcile")
+    } else {
+        logDebug { "safetyErrorReconcile: all errors cleared, stopping" }
+    }
+}
+
+void setDesired(Map desired, String lid, String st) {
+    int cur = LIGHT_PRIORITY[(desired[lid] ?: "off") as String]
+    if (LIGHT_PRIORITY[st] > cur) desired[lid] = st
+}
+
+boolean turnLightOff(light) {
+    // Standard off() first. Some drivers reject setLevel(0), so never call it first.
+    try {
+        light.off()
+        return true
+    } catch (Exception e) {
+        log.error "Light off() failed on ${light.displayName}: ${e.message}"
+    }
+    try {
+        light.setColor([hue: 0, saturation: 0, level: 0])
+        light.setLevel(0)
+        return true
+    } catch (Exception e2) {
+        log.error "Light fallback off failed on ${light.displayName}: ${e2.message}"
+    }
+    return false
 }
 
 void updateVisualLights() {
-    if (!state.activeSequences) state.activeSequences = [:]
-    Map desiredStates = [:] // lightId -> state ("green", "red", "blue", "yellow", "purple", "off")
-    Map authErrs = (state.authErrored ?: [:]) as Map
-    
     int numVacs = (settings["numVacs"] ?: 0) as int
-    
+    if (numVacs <= 0) return
+
+    boolean anyLight = false
+    for (int i = 1; i <= numVacs; i++) {
+        if (settings["vac${i}Light"]) { anyLight = true; break }
+    }
+    if (!anyLight) return
+
+    Map authErrs = (state.authErrored ?: [:]) as Map
+    Map matrix = getRoomMatrix()
+
+    // One pass over active sequences: which vacs are waiting / running?
+    Set<Integer> waitingVacs = new HashSet<Integer>()
+    Set<Integer> runningVacs = new HashSet<Integer>()
+    getActiveSequences().each { seqKey, seqState ->
+        if (!seqState) return
+        if (seqState.waitingForStart) {
+            normalizeToList(settings["seqRooms_${seqKey}"]).each { rc ->
+                def rd = matrix[rc.toString()]
+                if (rd) waitingVacs.add(rd.vacuumIndex as Integer)
+            }
+        } else if (seqState.running) {
+            Map rd = getCurrentRoomData(seqState as Map)
+            if (rd) {
+                if (seqState.pausedForDelay) {
+                    waitingVacs.add(rd.vacuumIndex as Integer)
+                } else {
+                    runningVacs.add(rd.vacuumIndex as Integer)
+                }
+            }
+        }
+    }
+
+    // Decide each vac's color, merge by priority when vacs share a light
+    Map desired = [:]
     for (int i = 1; i <= numVacs; i++) {
         def light = settings["vac${i}Light"]
         if (!light) continue
-        
-        String lid = light.id.toString()
-        String currentDesired = desiredStates[lid] ?: "off"
-        
-        // 1. Auth error takes highest priority (purple)
+
+        String color = "off"
         if (authErrs["${i}"] == true) {
-            desiredStates[lid] = "purple"
-            continue
-        }
-        
-        // 2. Water/other errors
-        Map errs = state."vac${i}Errors" ?: [:]
-        String errorColor = null
-        boolean hasBlue = false
-        boolean hasRed = false
-        errs.each { k, v ->
-            if (v) {
-                String lower = v.toLowerCase()
-                if (lower.contains("waste water tank full") || lower.contains("water empty") || 
-                    lower.contains("clean water tank empty") || lower.contains("dirty water tank full") || 
-                    lower.contains("water shortage") || lower.contains("water tank empty") || 
-                    (lower.contains("water") && (lower.contains("empty") || lower.contains("full")))) {
-                    hasBlue = true
-                } else {
-                    hasRed = true
-                }
-            }
-        }
-        if (hasBlue) errorColor = "blue"
-        else if (hasRed) errorColor = "red"
-        
-        if (errorColor) {
-            if (errorColor == "blue" || currentDesired != "blue") {
-                desiredStates[lid] = errorColor
-            }
+            color = "purple"
         } else {
-            // 3. Waiting/running states
-            boolean waiting = false
-            boolean running = false
-            
-            state.activeSequences.each { seqKey, seqState ->
-                if (seqState) {
-                    if (seqState.waitingForStart) {
-                        List seqRooms = normalizeToList(settings["seqRooms_${seqKey}"])
-                        if (seqRooms.any { rc -> state.globalRoomMatrix[rc.toString()]?.vacuumIndex == i }) {
-                            waiting = true
-                        }
-                    } else if (seqState.running) {
-                        int step = seqState.step as int
-                        List rooms = seqState.rooms as List
-                        if (step > 0 && step <= rooms.size()) {
-                            String roomCode = rooms[step - 1]
-                            Map rData = state.globalRoomMatrix[roomCode.toString()]
-                            if (rData?.vacuumIndex == i) {
-                                if (seqState.pausedForDelay) {
-                                    waiting = true
-                                } else {
-                                    running = true
-                                }
-                            }
-                        }
-                    }
+            Map errs = (state."vac${i}Errors" ?: [:]) as Map
+            boolean hasBlue = false
+            boolean hasRed = false
+            errs.values().each { v ->
+                if (v) {
+                    if (isWaterError(v.toString())) { hasBlue = true } else { hasRed = true }
                 }
             }
-            
-            if (waiting && currentDesired != "red" && currentDesired != "blue") {
-                desiredStates[lid] = "yellow"
-            } else if (running && currentDesired != "red" && currentDesired != "blue" && currentDesired != "yellow") {
-                desiredStates[lid] = "green"
-            }
+            if (hasBlue) color = "blue"
+            else if (hasRed) color = "red"
+            else if (waitingVacs.contains(i)) color = "yellow"
+            else if (runningVacs.contains(i)) color = "green"
         }
+        setDesired(desired, light.id.toString(), color)
     }
-    
-    // Apply states
-    Map processedLights = [:]
+
+    // Apply, but only when something actually changed
+    Map last = new HashMap((state.lastLight ?: [:]) as Map)
+    boolean cacheChanged = false
+    Set<String> done = new HashSet<String>()
+
     for (int i = 1; i <= numVacs; i++) {
         def light = settings["vac${i}Light"]
-        if (light) {
-            String lid = light.id.toString()
-            if (processedLights.containsKey(lid)) continue
-            processedLights[lid] = true
-            
-            String stateStr = desiredStates[lid] ?: "off"
-            int level = (settings["vac${i}LightLevel"] ?: 100) as int
-            if (level <= 0 || level > 100) level = 100
-            
-            int hueG = getHueSafe("vac${i}LightHueGreen", 33)
-            int hueY = getHueSafe("vac${i}LightHueYellow", 16)
-            int hueR = getHueSafe("vac${i}LightHueRed", 0)
-            int hueB = getHueSafe("vac${i}LightHueBlue", 66)
-            int hueP = getHueSafe("vac${i}LightHuePurple", 75)
-            
-            try {
-                if (stateStr == "green") {
-                    light.setColor([hue: hueG, saturation: 100, level: level])
-                } else if (stateStr == "red") {
-                    light.setColor([hue: hueR, saturation: 100, level: level])
-                } else if (stateStr == "blue") {
-                    light.setColor([hue: hueB, saturation: 100, level: level])
-                } else if (stateStr == "yellow") {
-                    light.setColor([hue: hueY, saturation: 100, level: level])
-                } else if (stateStr == "purple") {
-                    light.setColor([hue: hueP, saturation: 100, level: level])
-                } else if (stateStr == "off") {
-                    // Standard off() first. Some drivers reject setLevel(0) and would
-                    // abort the whole try block before off() ran, so never call it first.
-                    try {
-                        light.off()
-                    } catch (Exception e) {
-                        log.error "Light off() failed on ${light.displayName}: ${e.message}"
-                        try {
-                            light.setColor([hue: 0, saturation: 0, level: 0])
-                            light.setLevel(0)
-                        } catch (Exception e2) {
-                            log.error "Light fallback off failed on ${light.displayName}: ${e2.message}"
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                log.error "Light update failed on ${light.displayName}: ${e.message}"
+        if (!light) continue
+        String lid = light.id.toString()
+        if (!done.add(lid)) continue
+
+        String st = (desired[lid] ?: "off") as String
+        int level = (settings["vac${i}LightLevel"] ?: 100) as int
+        if (level <= 0 || level > 100) level = 100
+
+        int hue = 0
+        switch (st) {
+            case "green":  hue = getHueSafe("vac${i}LightHueGreen", 33); break
+            case "yellow": hue = getHueSafe("vac${i}LightHueYellow", 16); break
+            case "red":    hue = getHueSafe("vac${i}LightHueRed", 0); break
+            case "blue":   hue = getHueSafe("vac${i}LightHueBlue", 66); break
+            case "purple": hue = getHueSafe("vac${i}LightHuePurple", 75); break
+        }
+
+        String sig = (st == "off") ? "off" : "${st}:${hue}:${level}".toString()
+        if (last[lid] == sig) continue
+
+        boolean ok = false
+        try {
+            if (st == "off") {
+                ok = turnLightOff(light)
+            } else {
+                light.setColor([hue: hue, saturation: 100, level: level])
+                ok = true
             }
+        } catch (Exception e) {
+            log.error "Light update failed on ${light.displayName}: ${e.message}"
+        }
+        if (ok) {
+            last[lid] = sig
+            cacheChanged = true
+            logDebug { "LIGHT: ${light.displayName} -> ${sig}" }
         }
     }
+    if (cacheChanged) state.lastLight = last
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,40 +1189,31 @@ void healthStatusHandler(evt) {
     String newStatus = evt.value?.toString()?.trim()?.toLowerCase() ?: ""
     String oldStatus = evt.oldValue?.toString()?.trim()?.toLowerCase() ?: ""
 
-    def eventDevice = evt.getDevice()
-    String vacId = eventDevice?.getId()?.toString() ?: evt.deviceId?.toString()
+    int vacIdx = getVacIdx(evt)
+    def vac = (vacIdx > 0) ? settings["vac${vacIdx}"] : null
 
-    int vacIdx = -1
-    int numVacs = (settings["numVacs"] ?: 0) as int
-    for (int i = 1; i <= numVacs; i++) {
-        if (settings?."vac${i}"?.getId()?.toString() == vacId) {
-            vacIdx = i
-            break
-        }
-    }
-
-    logDebug "HEALTH-EVT: ${eventDevice?.displayName} healthStatus '${oldStatus}' -> '${newStatus}' (vac idx ${vacIdx})"
+    logDebug { "HEALTH-EVT: ${vac?.displayName ?: evt.deviceId} healthStatus '${oldStatus}' -> '${newStatus}' (vac idx ${vacIdx})" }
 
     if (vacIdx == -1) return
 
-    Map authErrs = (state.authErrored ?: [:]) as Map
+    Map authErrs = new HashMap((state.authErrored ?: [:]) as Map)
     boolean wasAuthErrored = (authErrs["${vacIdx}"] == true)
 
     if (newStatus == "online") {
         if (wasAuthErrored) {
-            log.warn "HEALTH-EVT: Vac${vacIdx} ${eventDevice?.displayName} back ONLINE (was auth-errored). Re-initializing rooms and schedule list."
+            log.warn "HEALTH-EVT: Vac${vacIdx} ${vac?.displayName} back ONLINE (was auth-errored). Re-initializing rooms and schedule list."
             authErrs.remove("${vacIdx}")
             state.authErrored = authErrs
 
-            refreshVacuumErrors()
+            refreshVacuumErrors(vacIdx)
             updateVisualLights()
             buildGlobalMatrixEngine((settings["numVacs"] ?: 0) as int)
             compileAndPublishSequenceList()
         } else {
-            logDebug "HEALTH-EVT: Vac${vacIdx} is online (no auth-error flag set)."
+            logDebug { "HEALTH-EVT: Vac${vacIdx} is online (no auth-error flag set)." }
         }
     } else {
-        logDebug "HEALTH-EVT: Vac${vacIdx} healthStatus not online: '${newStatus}' (not touching auth flag)"
+        logDebug { "HEALTH-EVT: Vac${vacIdx} healthStatus not online: '${newStatus}' (not touching auth flag)" }
     }
 }
 
@@ -1063,7 +1225,7 @@ void buildAutomatedCronSchedules() {
     int totalSeqs = (settings["numSequences"] ?: 1) as int
     for (int s = 1; s <= totalSeqs; s++) {
         if (settings["seqEnabled_${s}"] == false) {
-            logDebug "Sequence ${s} is disabled. Skipping schedule."
+            logDebug { "Sequence ${s} is disabled. Skipping schedule." }
             continue
         }
 
@@ -1078,15 +1240,16 @@ void buildAutomatedCronSchedules() {
 
             String cronExpression = ""
             if (settings["seqUsePeriodic_${s}"] == true) {
-                int interval = (settings["seqPeriodicDays_${s}"] ?: 2) as int
-                cronExpression = "0 ${cal.get(Calendar.MINUTE)} ${cal.get(Calendar.HOUR_OF_DAY)} 1/${interval} * ?"
-                logDebug "Scheduled sequence ${s} PERIODICALLY (every ${interval} days) with cron '${cronExpression}'"
+                // Fire daily; automatedSequenceTrigger decides whether enough days have passed.
+                // (A cron day-of-month "1/N" would restart the cycle every month.)
+                cronExpression = "0 ${cal.get(Calendar.MINUTE)} ${cal.get(Calendar.HOUR_OF_DAY)} * * ?"
+                logDebug { "Scheduled sequence ${s} PERIODICALLY (every ${settings["seqPeriodicDays_${s}"] ?: 2} days) with daily cron '${cronExpression}'" }
             } else {
                 List daysInput = normalizeToList(settings["seqDays_${s}"])
                 if (daysInput.size() == 0) continue
                 String daysString = daysInput.collect { it.toString().substring(0,3).toUpperCase() }.join(',')
                 cronExpression = "0 ${cal.get(Calendar.MINUTE)} ${cal.get(Calendar.HOUR_OF_DAY)} ? * ${daysString}"
-                logDebug "Scheduled sequence ${s} WEEKLY with cron '${cronExpression}'"
+                logDebug { "Scheduled sequence ${s} WEEKLY with cron '${cronExpression}'" }
             }
 
             Map data = [seqIdx: s]
@@ -1098,43 +1261,64 @@ void buildAutomatedCronSchedules() {
 }
 
 void automatedSequenceTrigger(Map data) {
-    Integer seqIdx = data?.seqIdx
-    if (seqIdx != null) {
-        logDebug "Cron trigger fired for sequence ${seqIdx}"
-        startSequenceExecution(seqIdx)
+    Integer seqIdx = data?.seqIdx as Integer
+    if (seqIdx == null) return
+
+    if (settings["seqUsePeriodic_${seqIdx}"] == true) {
+        int interval = (settings["seqPeriodicDays_${seqIdx}"] ?: 2) as int
+        long today = localEpochDay()
+        Map last = (state.lastPeriodicRun ?: [:]) as Map
+        def lastDay = last["${seqIdx}"]
+        if (lastDay != null && (today - (lastDay as long)) < interval) {
+            logDebug { "Cron trigger for sequence ${seqIdx}: only ${today - (lastDay as long)} day(s) since last run (interval ${interval}). Skipping." }
+            return
+        }
+        Map nl = new HashMap(last)
+        nl["${seqIdx}"] = today
+        state.lastPeriodicRun = nl
     }
+
+    logDebug { "Cron trigger fired for sequence ${seqIdx}" }
+    startSequenceExecution(seqIdx)
 }
 
 // ---------------------------------------------------------------------------
 // Sequence engine
 // ---------------------------------------------------------------------------
 
+// runIn with overwrite:false so concurrent sequences never cancel each other's jobs.
+// runId lets a job detect that it belongs to an older (finished/aborted) run and bail out.
+void scheduleEngine(int seqIdx, int targetStep, int secs, String runId) {
+    runIn(secs, "executeSequenceEngine", [data: [seqIdx: seqIdx, targetStep: targetStep, runId: runId], overwrite: false])
+}
+
 void startSequenceExecution(int seqIndex) {
-    logDebug "STARTSEQUENCEEXECUTION: Checking Seq ${seqIndex}"
+    logDebug { "STARTSEQUENCEEXECUTION: Checking Seq ${seqIndex}" }
     if (settings["seqEnabled_${seqIndex}"] == false) {
-        logDebug "Sequence ${seqIndex} is disabled. Ignoring trigger."
+        logDebug { "Sequence ${seqIndex} is disabled. Ignoring trigger." }
         return
     }
 
-    if (state.activeSequences == null) state.activeSequences = [:]
-    
     String seqKey = seqIndex.toString()
-    if (state.activeSequences.containsKey(seqKey)) {
+    if (getActiveSequences().containsKey(seqKey)) {
         log.warn "Sequence ${seqIndex} skipped: already running or waiting to start."
         return
     }
 
     if (isSequenceDelayedForSequence(seqIndex)) {
-        state.activeSequences[seqKey] = [
+        String runId = now().toString()
+        putActiveSequence(seqKey, [
             running: false,
             waitingForStart: true,
-            seqBlockedSince: now()
-        ]
+            seqBlockedSince: now(),
+            runId: runId
+        ])
         String blockDev = getSeqBlockDeviceName(seqIndex)
+        int interval = (settings.delayCheckInterval ?: 5) as int
         updateDashboardHtml("${getSeqName(seqIndex)} is waiting for ${blockDev}")
-        logDebug "Seq ${seqIndex} BLOCKED by ${blockDev}. Waiting to start. Retry in ${(settings.delayCheckInterval ?: 5)} min."
+        logDebug { "Seq ${seqIndex} BLOCKED by ${blockDev}. Waiting to start. Retry in ${interval} min." }
         updateVisualLights()
-        runIn(((settings.delayCheckInterval ?: 5) as int) * 60, "retrySequenceStart", [data: [seqIdx: seqIndex]])
+        runIn(interval * 60, "retrySequenceStart", [data: [seqIdx: seqIndex, runId: runId], overwrite: false])
         return
     }
     
@@ -1143,29 +1327,14 @@ void startSequenceExecution(int seqIndex) {
 
 void launchSequence(int seqIndex) {
     String seqKey = seqIndex.toString()
-    def seqState = state.activeSequences?.get(seqKey)
-    if (seqState?.running) return
+    Map existing = getActiveSequences()[seqKey] as Map
+    if (existing?.running) return
 
-    List roomsToClean = normalizeToList(settings["seqRooms_${seqIndex}"])
-    if (!roomsToClean) return
+    List<String> sortedRooms = getSortedRooms(seqIndex)
+    if (!sortedRooms) return
 
-    List roomObjs = []
-    roomsToClean.eachWithIndex { code, idx ->
-        def orderVal = settings["seq_${seqIndex}_order_${code}"]
-        int orderNum = idx + 1
-        if (orderVal != null) {
-            try { orderNum = orderVal.toString().toInteger() } catch (Exception e) {}
-        }
-        roomObjs << [ code: code, order: orderNum, origIdx: idx ]
-    }
-    roomObjs.sort { a, b -> 
-        if (a.order == b.order) return a.origIdx <=> b.origIdx
-        return a.order <=> b.order 
-    }
-    List sortedRooms = roomObjs.collect { it.code }
-
-    if (state.activeSequences == null) state.activeSequences = [:]
-    state.activeSequences[seqKey] = [
+    String runId = now().toString()
+    putActiveSequence(seqKey, [
         running: true,
         waitingForStart: false,
         step: 1,
@@ -1174,20 +1343,24 @@ void launchSequence(int seqIndex) {
         pausedForDelay: false,
         roomBlockedSince: null,
         lastStartedStep: null,
-        startedRoomCode: null
-    ]
+        lastStartedAt: 0,
+        startedRoomCode: null,
+        dockRecheckStep: null,
+        runId: runId
+    ])
 
-    logDebug "LAUNCHSEQUENCE: START seq ${seqIndex}: ${sortedRooms.size()} room(s) -> ${sortedRooms}"
+    logDebug { "LAUNCHSEQUENCE: START seq ${seqIndex}: ${sortedRooms.size()} room(s) -> ${sortedRooms}" }
     updateVisualLights()
-    executeSequenceEngine([seqIdx: seqIndex, targetStep: 1])
+    executeSequenceEngine([seqIdx: seqIndex, targetStep: 1, runId: runId])
 }
 
 void retrySequenceStart(Map data) {
-    Integer seqIdx = data?.seqIdx
+    Integer seqIdx = data?.seqIdx as Integer
     if (seqIdx == null) return
     String seqKey = seqIdx.toString()
-    def seqState = state.activeSequences?.get(seqKey)
+    Map seqState = getActiveSequences()[seqKey] as Map
     if (!seqState || !seqState.waitingForStart) return
+    if (data.runId != null && seqState.runId?.toString() != data.runId.toString()) return
 
     if (isSequenceDelayedForSequence(seqIdx)) {
         long maxMs = ((settings.maxBlockWaitHours ?: 12) as long) * 3600000L
@@ -1196,43 +1369,51 @@ void retrySequenceStart(Map data) {
         if (now() - blockedSince > maxMs) {
             log.warn "Sequence ${seqIdx} TIMED OUT waiting for start block to clear. Dropping this run."
             updateDashboardHtml("${getSeqName(seqIdx)} timed out waiting to start.")
-            state.activeSequences.remove(seqKey)
+            removeActiveSequence(seqKey)
             updateVisualLights()
             return
         }
         
-        String blockDev = getSeqBlockDeviceName(seqIdx)
-        logDebug "RETRYSEQSTART: Seq ${seqIdx} still BLOCKED by ${blockDev}. Retrying in ${(settings.delayCheckInterval ?: 5)} min."
-        int delaySecs = ((settings.delayCheckInterval ?: 5) as int) * 60
-        runIn(delaySecs, "retrySequenceStart", [data: [seqIdx: seqIdx]])
+        int interval = (settings.delayCheckInterval ?: 5) as int
+        logDebug { "RETRYSEQSTART: Seq ${seqIdx} still BLOCKED by ${getSeqBlockDeviceName(seqIdx)}. Retrying in ${interval} min." }
+        runIn(interval * 60, "retrySequenceStart", [data: [seqIdx: seqIdx, runId: data.runId], overwrite: false])
     } else {
-        logDebug "RETRYSEQSTART: Seq ${seqIdx} start block CLEARED. Launching."
+        logDebug { "RETRYSEQSTART: Seq ${seqIdx} start block CLEARED. Launching." }
         launchSequence(seqIdx)
     }
 }
 
 void executeSequenceEngine(Map data) {
-    Integer seqIdx = data?.seqIdx
-    int targetStep = data?.targetStep ?: 1
+    Integer seqIdx = data?.seqIdx as Integer
     if (seqIdx == null) return
+    int targetStep = (data?.targetStep ?: 1) as int
     
     String seqKey = seqIdx.toString()
-    def seqState = state.activeSequences?.get(seqKey)
+    Map seqState = getActiveSequences()[seqKey] as Map
     if (!seqState || !seqState.running) return
 
-    if (seqState.lastStartedStep == targetStep) return
+    // Ignore stale jobs from an older run, or for a step that is already done
+    if (data.runId != null && seqState.runId?.toString() != data.runId.toString()) {
+        logDebug { "EXECENGINE: Seq ${seqIdx} ignoring stale job (run ${data.runId})" }
+        return
+    }
+    if (targetStep < ((seqState.step ?: 1) as int)) return
+    if (seqState.lastStartedStep != null && (seqState.lastStartedStep as int) >= targetStep) return
+
+    String runId = seqState.runId?.toString()
+    List rooms = seqState.rooms as List
 
     seqState.intermissionDelayActive = false
     seqState.step = targetStep
-    state.activeSequences[seqKey] = seqState
 
-    if (targetStep > seqState.rooms.size()) {
+    if (targetStep > rooms.size()) {
         terminateSequence(seqIdx, true)
         return
     }
 
-    String currentRoomCode = seqState.rooms[targetStep - 1]
-    Map roomData = state.globalRoomMatrix ? state.globalRoomMatrix[currentRoomCode.toString()] : null
+    Map matrix = getRoomMatrix()
+    String currentRoomCode = rooms[targetStep - 1].toString()
+    Map roomData = matrix[currentRoomCode] as Map
     String roomLabel = roomData?.roomName ?: currentRoomCode
     String vacLabel = roomData?.vacLabel ?: "Vacuum"
 
@@ -1247,78 +1428,125 @@ void executeSequenceEngine(Map data) {
             updateDashboardHtml("${getSeqName(seqIdx)}: Skipped room '${roomLabel}' (blocked by ${blockingDevice} for ${maxMin}+ min)")
             seqState.roomBlockedSince = null
             seqState.pausedForDelay = false
-            state.activeSequences[seqKey] = seqState
-            executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1])
+            putActiveSequence(seqKey, seqState)
+            executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1, runId: runId])
             return
         }
         
-        if (!seqState.pausedForDelay) {
+        boolean firstBlock = !seqState.pausedForDelay
+        if (firstBlock) {
             seqState.pausedForDelay = true
             if (seqState.roomBlockedSince == null) seqState.roomBlockedSince = now()
-            state.activeSequences[seqKey] = seqState
+        }
+        putActiveSequence(seqKey, seqState)
+        if (firstBlock) {
             updateDashboardHtml("${vacLabel} is waiting for ${blockingDevice}")
-            logDebug "EXECENGINE: Step ${targetStep} (${roomLabel}) BLOCKED by ${blockingDevice}. Waiting..."
+            logDebug { "EXECENGINE: Step ${targetStep} (${roomLabel}) BLOCKED by ${blockingDevice}. Waiting..." }
             updateVisualLights()
         }
         
-        runIn(((settings.delayCheckInterval ?: 5) as int) * 60, "executeSequenceEngine", [data: [seqIdx: seqIdx, targetStep: targetStep]])
+        scheduleEngine(seqIdx, targetStep, ((settings.delayCheckInterval ?: 5) as int) * 60, runId)
         return
     }
 
     seqState.pausedForDelay = false
     seqState.roomBlockedSince = null
     seqState.lastStartedStep = targetStep
-    state.activeSequences[seqKey] = seqState
+    putActiveSequence(seqKey, seqState)
     
     if (!roomData) {
-        logDebug "EXECENGINE: Room data missing for ${currentRoomCode}, skipping."
-        executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1])
+        logDebug { "EXECENGINE: Room data missing for ${currentRoomCode}, skipping." }
+        executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1, runId: runId])
         return
     }
 
     def targetVacDevice = settings?."vac${roomData.vacuumIndex}"
     if (!targetVacDevice) {
-        logDebug "EXECENGINE: Vac ${roomData.vacuumIndex} not configured, skipping."
-        executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1])
+        logDebug { "EXECENGINE: Vac ${roomData.vacuumIndex} not configured, skipping." }
+        executeSequenceEngine([seqIdx: seqIdx, targetStep: targetStep + 1, runId: runId])
         return
     }
 
-    logDebug "EXECENGINE: Seq ${seqIdx} Step ${targetStep} CLEAR. Starting ${roomLabel} on ${vacLabel}."
+    logDebug { "EXECENGINE: Seq ${seqIdx} Step ${targetStep} CLEAR. Starting ${roomLabel} on ${vacLabel}." }
     updateDashboardHtml("${getSeqName(seqIdx)} Active: Cleaning ${roomLabel}")
     updateVisualLights()
-    executeStepAnnouncement(seqIdx, currentRoomCode, roomData.roomName, roomData.vacLabel)
+    executeStepAnnouncement(seqIdx, currentRoomCode, roomData.roomName as String, roomData.vacLabel as String)
 
     String mopConfig = settings["seq_${seqIdx}_mop_${currentRoomCode}"] ?: "DEFAULT"
     try {
         targetVacDevice.appRoomClean(roomData.nativeRoomId.toString(), mopConfig)
-        addChildHistory(roomData.roomName, "started")
+        addChildHistory(roomData.roomName as String, "started")
         seqState.startedRoomCode = currentRoomCode
-        state.activeSequences[seqKey] = seqState
+        seqState.lastStartedAt = now()
+        putActiveSequence(seqKey, seqState)
     } catch (Exception e) {
         log.error "appRoomClean failed for room ${roomData.roomName}: ${e.message}"
-        runIn(5, "executeSequenceEngine", [data: [seqIdx: seqIdx, targetStep: targetStep + 1]])
+        scheduleEngine(seqIdx, targetStep + 1, 5, runId)
+    }
+}
+
+// A room is done: update bin counters, history, then wait the buffer and start the next room
+void roomFinished(int seqIdx, Map seqState, Map roomData, vac) {
+    String seqKey = seqIdx.toString()
+    int vIdx = roomData.vacuumIndex as int
+    int currentStep = seqState.step as int
+
+    logDebug { "VAC-STATE: ${vac?.displayName} finished cleaning ${roomData.roomName}." }
+
+    boolean autoEmpty = settings["vac${vIdx}AutoEmpty"] ?: false
+    if (autoEmpty && vac) {
+        def areaStr = vac.currentValue("cleanArea")
+        if (areaStr != null) {
+            BigDecimal area = 0
+            try { area = areaStr.toString() as BigDecimal } catch (Exception e) { }
+            
+            BigDecimal currentTotal = (state."vac${vIdx}TotalSqFt" ?: 0) as BigDecimal
+            currentTotal += area
+            
+            BigDecimal limit = (settings["vac${vIdx}BinSqrFeet"] ?: 50) as BigDecimal
+            
+            if (currentTotal >= limit) {
+                logDebug { "VAC-STATE: Auto-empty threshold reached (${currentTotal} >= ${limit}). Triggering dust collection." }
+                try { vac.execute("app_start_collect_dust") } catch (Exception e) { }
+                currentTotal = 0
+            }
+            state."vac${vIdx}TotalSqFt" = currentTotal
+            logDebug { "VAC-STATE: Area total is now ${currentTotal} / ${limit}" }
+            updateBinPercentages()
+        }
+    }
+
+    if (seqState.startedRoomCode) {
+        addChildHistory(roomData.roomName as String, "completed")
+        seqState.startedRoomCode = null
+    }
+
+    int bufferMinutes = (settings["seqDelayAfter_${seqIdx}"] ?: 2) as int
+    seqState.intermissionDelayActive = true
+    putActiveSequence(seqKey, seqState)
+    
+    String runId = seqState.runId?.toString()
+    logDebug { "VAC-STATE: Seq ${seqIdx} waiting ${bufferMinutes} min before next room." }
+    
+    if (bufferMinutes > 0) {
+        scheduleEngine(seqIdx, currentStep + 1, bufferMinutes * 60, runId)
+    } else {
+        executeSequenceEngine([seqIdx: seqIdx, targetStep: currentStep + 1, runId: runId])
     }
 }
 
 void vacuumStateHandler(evt) {
-    String newState = evt.value?.toString()?.trim()?.toLowerCase()
-    logDebug "VAC-STATE: ${evt.device?.displayName} -> '${newState}'"
+    String newState = evt.value?.toString()?.trim()?.toLowerCase() ?: ""
+    int vacIdx = getVacIdx(evt)
+    def vac = (vacIdx > 0) ? settings["vac${vacIdx}"] : null
 
-    def eventDevice = evt.getDevice()
-    String vacId = eventDevice?.getId()?.toString() ?: evt.deviceId?.toString()
-    int vacIdx = -1
-    int numVacs = (settings["numVacs"] ?: 0) as int
-    for (int i = 1; i <= numVacs; i++) {
-        if (settings?."vac${i}"?.getId()?.toString() == vacId) {
-            vacIdx = i
-            break
-        }
-    }
+    logDebug { "VAC-STATE: ${vac?.displayName ?: evt.deviceId} -> '${newState}'" }
+    if (!vac) return
 
-    if (isAuthErrorValue(newState) && vacIdx != -1) {
-        Map authErrs = (state.authErrored ?: [:]) as Map
+    if (isAuthErrorValue(newState)) {
+        Map authErrs = new HashMap((state.authErrored ?: [:]) as Map)
         if (authErrs["${vacIdx}"] != true) {
-            log.warn "AUTH-EVT: Vac${vacIdx} (${eventDevice?.displayName}) reports authorization error"
+            log.warn "AUTH-EVT: Vac${vacIdx} (${vac.displayName}) reports authorization error"
             authErrs["${vacIdx}"] = true
             state.authErrored = authErrs
             updateVisualLights()
@@ -1326,155 +1554,125 @@ void vacuumStateHandler(evt) {
         return
     }
     
-    if (newState?.contains("emptying") || newState == "empty_bin") {
-        if (vacIdx != -1) {
-            def vd = settings?."vac${vacIdx}"
-            boolean autoEmpty = settings["vac${vacIdx}AutoEmpty"] ?: false
-            if (autoEmpty) {
-                BigDecimal prev = (state."vac${vacIdx}TotalSqFt" ?: 0) as BigDecimal
-                state."vac${vacIdx}TotalSqFt" = 0
-                logDebug "VAC-STATE: ${vd.displayName} is emptying bin. Reset SqFt counter (was ${prev})."
-                updateDashboardHtml("${vd.displayName} emptied bin. SqFt counter reset.")
-                updateBinPercentages()
-            }
-        }
-        return
-    }
-    
-    if (newState in ["charging", "docked", "charging_complete"]) {
-        refreshVacuumErrors()
-        updateVisualLights()
-    }
-    
-    if (!state.activeSequences) {
-        logDebug "VAC-STATE: No active sequences."
-        return
-    }
-    
-    if (!(newState in ["charging", "docked", "charging_complete"])) {
-        logDebug "VAC-STATE: Ignoring state '${newState}'"
-        return
-    }
-
-    if (!vacId) {
-        logDebug "VAC-STATE: Could not determine vacId from event."
-        return
-    }
-    
-    List<String> seqKeys = state.activeSequences.keySet().toList()
-    for (String seqKey in seqKeys) {
-        def seqState = state.activeSequences[seqKey]
-        if (!seqState) {
-            logDebug "VAC-STATE: Seq ${seqKey} state is null."
-            continue
-        }
-        if (!seqState.running) {
-            logDebug "VAC-STATE: Seq ${seqKey} is not running."
-            continue
-        }
-        if (seqState.intermissionDelayActive) {
-            logDebug "VAC-STATE: Seq ${seqKey} is in intermission delay."
-            continue
-        }
-        if (seqState.pausedForDelay) {
-            logDebug "VAC-STATE: Seq ${seqKey} is paused for delay."
-            continue
-        }
-        
-        Integer seqIdx = seqKey.toInteger()
-        int currentStep = seqState.step as int
-        List roomsList = seqState.rooms as List
-        if (currentStep <= 0 || currentStep > roomsList.size()) {
-            logDebug "VAC-STATE: Seq ${seqIdx} step ${currentStep} out of bounds."
-            continue
-        }
-        
-        String currentRoomCode = roomsList[currentStep - 1]
-        Map roomData = state.globalRoomMatrix ? state.globalRoomMatrix[currentRoomCode.toString()] : null
-        if (!roomData) {
-            logDebug "VAC-STATE: Seq ${seqIdx} roomData null for code ${currentRoomCode}."
-            continue
-        }
-        
-        def expectedVac = settings?."vac${roomData.vacuumIndex}"
-        if (!expectedVac) {
-            logDebug "VAC-STATE: Seq ${seqIdx} expectedVac not found for index ${roomData.vacuumIndex}."
-            continue
-        }
-        
-        if (expectedVac?.getId()?.toString() != vacId) {
-            logDebug "VAC-STATE: Seq ${seqIdx} vacuum mismatch. Expected ${expectedVac.displayName}, got ${evt.device?.displayName}."
-            continue
-        }
-        
-        logDebug "VAC-STATE: ${evt.device?.displayName} finished cleaning ${roomData.roomName}."
-        int vIdx = roomData.vacuumIndex
-        
-        boolean autoEmpty = settings["vac${vIdx}AutoEmpty"] ?: false
+    if (newState.contains("emptying") || newState == "empty_bin") {
+        boolean autoEmpty = settings["vac${vacIdx}AutoEmpty"] ?: false
         if (autoEmpty) {
-            def areaStr = expectedVac.currentValue("cleanArea")
-            if (areaStr != null) {
-                BigDecimal area = 0
-                try { area = areaStr.toString() as BigDecimal } catch (Exception e) {}
-                
-                BigDecimal currentTotal = (state."vac${vIdx}TotalSqFt" ?: 0) as BigDecimal
-                currentTotal += area
-                
-                BigDecimal limit = (settings["vac${vIdx}BinSqrFeet"] ?: 50) as BigDecimal
-                
-                if (currentTotal >= limit) {
-                    logDebug "VAC-STATE: Auto-empty threshold reached (${currentTotal} >= ${limit}). Triggering dust collection."
-                    try { expectedVac.execute("app_start_collect_dust") } catch (Exception e) {}
-                    currentTotal = 0
+            BigDecimal prev = (state."vac${vacIdx}TotalSqFt" ?: 0) as BigDecimal
+            state."vac${vacIdx}TotalSqFt" = 0
+            logDebug { "VAC-STATE: ${vac.displayName} is emptying bin. Reset SqFt counter (was ${prev})." }
+            updateDashboardHtml("${vac.displayName} emptied bin. SqFt counter reset.")
+            updateBinPercentages()
+        }
+        return
+    }
+    
+    if (!DOCK_STATES.contains(newState)) return
+
+    // Docked: refresh only this vac's errors and the light
+    refreshVacuumErrors(vacIdx)
+    updateVisualLights()
+
+    Map active = getActiveSequences()
+    if (!active) return
+    Map matrix = getRoomMatrix()
+
+    for (String seqKey in active.keySet().toList()) {
+        Map seqState = active[seqKey] as Map
+        int seqIdx = seqKey.toInteger()
+
+        // One summary line instead of a log per skip condition
+        String skip = null
+        Map roomData = null
+        if (!seqState) {
+            skip = "state is null"
+        } else if (!seqState.running) {
+            skip = "not running"
+        } else if (seqState.intermissionDelayActive) {
+            skip = "in intermission delay"
+        } else if (seqState.pausedForDelay) {
+            skip = "paused for delay"
+        } else {
+            int step = (seqState.step ?: 0) as int
+            List roomsList = (seqState.rooms ?: []) as List
+            if (step < 1 || step > roomsList.size()) {
+                skip = "step ${step} out of bounds"
+            } else {
+                roomData = matrix[roomsList[step - 1].toString()] as Map
+                if (!roomData) {
+                    skip = "no room data for ${roomsList[step - 1]}"
+                } else if ((roomData.vacuumIndex as int) != vacIdx) {
+                    skip = "current room belongs to vac${roomData.vacuumIndex}, event was vac${vacIdx}"
                 }
-                state."vac${vIdx}TotalSqFt" = currentTotal
-                logDebug "VAC-STATE: Area total is now ${currentTotal} / ${limit}"
-                updateBinPercentages()
             }
         }
-
-        if (seqState.startedRoomCode) {
-            addChildHistory(roomData.roomName, "completed")
-            seqState.startedRoomCode = null
+        if (skip) {
+            logDebug { "VAC-STATE: Seq ${seqIdx} skipped: ${skip}." }
+            continue
         }
 
-        int bufferMinutes = (settings["seqDelayAfter_${seqIdx}"] ?: 2) as int
-        seqState.intermissionDelayActive = true
-        state.activeSequences[seqKey] = seqState
-        
-        logDebug "VAC-STATE: Seq ${seqIdx} waiting ${bufferMinutes} min before next room."
-        
-        if (bufferMinutes > 0) {
-            runIn(bufferMinutes * 60, "executeSequenceEngine", [data: [seqIdx: seqIdx, targetStep: currentStep + 1]])
-        } else {
-            executeSequenceEngine([seqIdx: seqIdx, targetStep: currentStep + 1])
+        // A dock/charging event right after a room start is almost certainly the vac
+        // still leaving the dock. Ignore it, but leave a watchdog in case it never leaves.
+        long startedAt = (seqState.lastStartedAt ?: 0) as long
+        long sinceStart = now() - startedAt
+        if (startedAt > 0 && sinceStart < ROOM_START_GRACE_MS) {
+            int step = seqState.step as int
+            logDebug { "VAC-STATE: Seq ${seqIdx} ignoring early '${newState}' (${(sinceStart / 1000) as int}s after room start)." }
+            if (seqState.dockRecheckStep == null || (seqState.dockRecheckStep as int) != step) {
+                seqState.dockRecheckStep = step
+                putActiveSequence(seqKey, seqState)
+                int secs = (((ROOM_START_GRACE_MS - sinceStart) / 1000) as int) + 5
+                runIn(secs, "earlyDockRecheck", [data: [seqIdx: seqIdx, step: step, runId: seqState.runId?.toString()], overwrite: false])
+            }
+            continue
         }
+
+        roomFinished(seqIdx, seqState, roomData, vac)
+    }
+}
+
+// Watchdog: if the vac is still docked after the start grace period, the room never really ran
+void earlyDockRecheck(Map data) {
+    Integer seqIdx = data?.seqIdx as Integer
+    if (seqIdx == null) return
+    Map seqState = getActiveSequences()[seqIdx.toString()] as Map
+    if (!seqState || !seqState.running) return
+    if (seqState.runId?.toString() != data.runId?.toString()) return
+    if ((seqState.step as int) != (data.step as int)) return
+    if (seqState.intermissionDelayActive || seqState.pausedForDelay) return
+
+    Map roomData = getCurrentRoomData(seqState)
+    if (!roomData) return
+    def vac = settings["vac${roomData.vacuumIndex}"]
+    String cur = vac?.currentValue("state")?.toString()?.trim()?.toLowerCase()
+    if (cur && DOCK_STATES.contains(cur)) {
+        logDebug { "DOCK-RECHECK: Seq ${seqIdx} vac still '${cur}' after start grace period; treating room as finished." }
+        roomFinished(seqIdx, seqState, roomData, vac)
     }
 }
 
 void delayDeviceChangeHandler(evt) {
-    if (!state.activeSequences) return
+    Map active = getActiveSequences()
+    if (!active) return
 
-    List<String> seqKeys = state.activeSequences.keySet().toList()
-    for (String seqKey in seqKeys) {
-        def seqState = state.activeSequences[seqKey]
+    for (String seqKey in active.keySet().toList()) {
+        Map seqState = active[seqKey] as Map
         if (!seqState) continue
         
-        Integer seqIdx = seqKey.toInteger()
+        int seqIdx = seqKey.toInteger()
         
         if (seqState.waitingForStart) {
             if (!isSequenceDelayedForSequence(seqIdx)) {
-                logDebug "DELAY-EVT: Seq ${seqIdx} start block CLEARED. Launching."
+                logDebug { "DELAY-EVT: Seq ${seqIdx} start block CLEARED. Launching." }
                 launchSequence(seqIdx)
             }
         } else if (seqState.running && seqState.pausedForDelay && !seqState.intermissionDelayActive) {
             int currentStep = seqState.step as int
             List roomsList = seqState.rooms as List
             if (currentStep > 0 && currentStep <= roomsList.size()) {
-                String currentRoomCode = roomsList[currentStep - 1]
+                String currentRoomCode = roomsList[currentStep - 1].toString()
                 if (getRoomDelayBlockingDevice(seqIdx, currentRoomCode) == null) {
-                    logDebug "DELAY-EVT: Seq ${seqIdx} room ${currentRoomCode} block CLEARED. Resuming."
-                    executeSequenceEngine([seqIdx: seqIdx, targetStep: currentStep])
+                    logDebug { "DELAY-EVT: Seq ${seqIdx} room ${currentRoomCode} block CLEARED. Resuming." }
+                    executeSequenceEngine([seqIdx: seqIdx, targetStep: currentStep, runId: seqState.runId?.toString()])
                 }
             }
         }
@@ -1486,43 +1684,45 @@ void vacuumErrorHandler(evt) {
     String newVal = evt.value?.toString()?.trim() ?: ""
     String oldVal = evt.oldValue?.toString()?.trim() ?: ""
 
-    def eventDevice = evt.getDevice()
-    String vacId = eventDevice?.getId()?.toString()
-    if (!vacId) vacId = evt.deviceId?.toString()
-
-    int vacIdx = -1
-    int numVacs = (settings["numVacs"] ?: 0) as int
-    for (int i = 1; i <= numVacs; i++) {
-        if (settings?."vac${i}"?.getId()?.toString() == vacId) {
-            vacIdx = i
-            break
-        }
-    }
+    int vacIdx = getVacIdx(evt)
+    def vac = (vacIdx > 0) ? settings["vac${vacIdx}"] : null
+    String deviceName = vac?.displayName ?: evt.displayName ?: "Vacuum"
 
     if (vacIdx != -1) {
-        if (state."vac${vacIdx}Errors" == null) state."vac${vacIdx}Errors" = [:]
-        boolean wasSet = state."vac${vacIdx}Errors".containsKey(attr)
+        // copy -> modify -> reassign: in-place mutation of a state map does not reliably persist
+        Map m = new HashMap((state."vac${vacIdx}Errors" ?: [:]) as Map)
+
         if (isClearErrorValue(newVal)) {
-            state."vac${vacIdx}Errors".remove(attr)
-            logDebug "ERROR-EVT: Removed '${attr}' from vac${vacIdx} error state (was ${wasSet ? 'set' : 'not set'}). Map now: ${state."vac${vacIdx}Errors"}"
+            m.remove(attr)
+            logDebug { "ERROR-EVT: Clear received for '${attr}' on vac${vacIdx}. Map now: ${m}" }
+        } else if (isTransientError(newVal)) {
+            // Transient network errors must not light the bulb
+            m.remove(attr)
+            logDebug { "ERROR-EVT: Ignoring transient '${attr}'='${newVal}' on vac${vacIdx}. Map now: ${m}" }
         } else {
-            state."vac${vacIdx}Errors"[attr] = newVal
-            logDebug "ERROR-EVT: Set '${attr}' for vac${vacIdx} = '${newVal}'"
+            m[attr] = newVal
+            logDebug { "ERROR-EVT: Set '${attr}'='${newVal}' on vac${vacIdx}. Map now: ${m}" }
         }
+
+        state."vac${vacIdx}Errors" = m
         updateVisualLights()
 
-        // Schedule reconciliation in 20s to catch a race with refreshVacuumErrors()
-        // reading a stale currentValue during a state-change event
-        runIn(20, "reconcileErrorState")
+        // If errors are still present, chain a reconciliation every 5 min
+        if (m.size() > 0) {
+            runIn(300, "safetyErrorReconcile")
+        }
     } else {
-        logDebug "ERROR-EVT: Could not match device ${eventDevice?.displayName} (id=${vacId}) to a configured vac"
+        logDebug { "ERROR-EVT: Could not match device ${deviceName} (id=${evt.deviceId}) to a configured vac" }
     }
 
-    logDebug "ERROR-EVT: ${eventDevice?.displayName} ${attr} changed from '${oldVal}' to '${newVal}'"
+    logDebug { "ERROR-EVT: ${deviceName} ${attr} changed from '${oldVal}' to '${newVal}'" }
 
     boolean newClear = isClearErrorValue(newVal)
     boolean oldClear = isClearErrorValue(oldVal)
-    String deviceName = eventDevice?.displayName ?: "Vacuum"
+
+    // Announcement logic: skip transient errors and clear-of-clear
+    if (isTransientError(newVal)) return
+    if (newClear && oldClear) return
 
     def spk = settings.errorAlertSpeaker
     if (!spk) return
@@ -1530,41 +1730,50 @@ void vacuumErrorHandler(evt) {
     String msg = null
     if (!newClear) {
         msg = "${deviceName} reports ${attr}: ${newVal}"
-    } else if (!oldClear && newClear) {
+    } else if (!oldClear) {
         msg = "${deviceName} ${attr} cleared"
     } else {
         return
     }
 
-    String dedupKey = "${vacId ?: '?'}:${attr}:${newVal}"
-    Map lastAnnounce = (state.lastErrorAnnounce ?: [:]) as Map
+    String dedupKey = "${evt.deviceId ?: '?'}:${attr}:${newVal}".toString()
     long nowMs = now()
+    // Copy, prune entries older than 1 hour, then dedupe
+    Map lastAnnounce = [:]
+    ((state.lastErrorAnnounce ?: [:]) as Map).each { k, v ->
+        if ((nowMs - (v as long)) < 3600000L) lastAnnounce[k] = v
+    }
     long lastMs = (lastAnnounce[dedupKey] ?: 0) as long
     if ((nowMs - lastMs) < 60000) {
-        logDebug "ERROR-EVT: Suppressed duplicate announcement."
+        logDebug { "ERROR-EVT: Suppressed duplicate announcement." }
+        state.lastErrorAnnounce = lastAnnounce
         return
     }
 
     lastAnnounce[dedupKey] = nowMs
     state.lastErrorAnnounce = lastAnnounce
 
-    String command = (settings.echoCommand ?: "speak").trim().toLowerCase()
-    logDebug "ERROR-EVT: Announcing to ${spk.displayName}: '${msg}'"
-    try {
-        if (command == "speakmessage") spk.speakMessage(msg) else spk.speak(msg)
-    } catch (Exception e) {
-        log.error "Error announcement failed on ${spk.displayName}: ${e.message}"
-    }
+    announce(spk, msg)
 }
 
 void updateBinPercentages() {
-    def childDevice = getChildDevice("rr_scheduler_child_" + app.id)
+    def childDevice = getTile()
     if (!childDevice) return
     
-    if (state.sentBinPercents == null) state.sentBinPercents = [:]
-    
+    Map sent = new HashMap((state.sentBinPercents ?: [:]) as Map)
     int numVacs = (settings["numVacs"] ?: 0) as int
-    for (int i = 1; i <= 10; i++) {
+
+    // Only walk as far as we have vacs or previously-sent attributes (tile supports up to 10)
+    int maxSentIdx = 0
+    sent.keySet().each { k ->
+        try { maxSentIdx = Math.max(maxSentIdx, k.toString().toInteger()) } catch (Exception e) { }
+    }
+    int maxIdx = Math.min(10, Math.max(numVacs, maxSentIdx))
+
+    boolean changed = false
+    for (int i = 1; i <= maxIdx; i++) {
+        String key = i.toString()
+        String val = ""
         if (i <= numVacs) {
             def vac = settings?."vac${i}"
             boolean autoEmpty = settings["vac${i}AutoEmpty"] ?: false
@@ -1572,173 +1781,117 @@ void updateBinPercentages() {
                 BigDecimal total = (state."vac${i}TotalSqFt" ?: 0) as BigDecimal
                 BigDecimal limit = (settings["vac${i}BinSqrFeet"] ?: 50) as BigDecimal
                 if (limit <= 0) limit = 50
-                
-                int percent = Math.min(100, Math.round((total / limit) * 100))
-                String val = "${percent}%"
-                
-                childDevice.sendEvent(name: "binPercent${i}", value: val)
-                state.sentBinPercents[i] = true
-            } else {
-                if (state.sentBinPercents[i]) {
-                    childDevice.sendEvent(name: "binPercent${i}", value: "")
-                    state.sentBinPercents[i] = false
-                }
-            }
-        } else {
-            if (state.sentBinPercents[i]) {
-                childDevice.sendEvent(name: "binPercent${i}", value: "")
-                state.sentBinPercents[i] = false
+                int percent = Math.min(100, (int) Math.round(((total / limit) * 100) as double))
+                val = "${percent}%".toString()
             }
         }
+
+        def prev = sent[key]
+        if (prev != val) {
+            // Don't send a clear for something we never sent
+            if (!(prev == null && val == "")) {
+                childDevice.sendEvent(name: "binPercent${i}", value: val)
+            }
+            sent[key] = val
+            changed = true
+        }
     }
+    if (changed) state.sentBinPercents = sent
 }
 
+// Returns the display name of the first blocking device for this room, or null if clear
 String getRoomDelayBlockingDevice(int seqIdx, String roomCode) {
     if (!(settings["seq_${seqIdx}_delayEnable_${roomCode}"] as Boolean)) return null
     int count = (settings["seq_${seqIdx}_delayCount_${roomCode}"] ?: 1) as int
 
     for (int i = 1; i <= count; i++) {
-        String suffix = (i == 1) ? "" : "_${i}"
-        String devName    = "seq_${seqIdx}_delayDevice${suffix}_${roomCode}"
-        String eqName     = "seq_${seqIdx}_delayEq${suffix}_${roomCode}"
-        String attrName   = "seq_${seqIdx}_delayAttr${suffix}_${roomCode}"
-        String enumName   = "seq_${seqIdx}_delayValueEnum${suffix}_${roomCode}"
-        String numName    = "seq_${seqIdx}_delayValueNumber${suffix}_${roomCode}"
-        String strName    = "seq_${seqIdx}_delayValueString${suffix}_${roomCode}"
-        String opName     = "seq_${seqIdx}_delayNumOp${suffix}_${roomCode}"
-
-        def dev = firstOrNull(settings[devName])
-        if (!dev) continue
-        String attr = settings[attrName]?.toString()
-        if (!attr) continue
-        String eq = settings[eqName]?.toString() ?: "="
-
-        def metaAttr = dev.getSupportedAttributes()?.find { it.getName() == attr }
-        if (!metaAttr) continue
-
-        String dt = metaAttr.dataType?.toUpperCase() ?: "STRING"
-        def vals = metaAttr.getValues()
-
-        boolean blockMatch = false
-
-        if (vals && vals.size() > 0) {
-            String target = settings[enumName]?.toString()?.trim()
-            if (!target) continue
-            String currentVal = dev.currentValue(attr)?.toString()?.trim()
-            blockMatch = (currentVal == target)
-            if (eq == "!=") blockMatch = !blockMatch
-            logDebug "BlockEval: Room ${roomCode}, Dev ${dev.displayName}, ${attr}: '${currentVal}' == '${target}' ? ${blockMatch}"
-        } else if (dt in ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]) {
-            def rawNum = settings[numName]
-            if (rawNum == null) continue
-            BigDecimal targetNum
-            try { targetNum = rawNum.toString() as BigDecimal } catch (Exception e) { continue }
-
-            String operator = settings[opName]?.toString() ?: "="
-            def cv = dev.currentValue(attr)
-            if (cv == null) continue
-            BigDecimal cn
-            try { cn = cv.toString() as BigDecimal } catch (Exception e) { continue }
-
-            switch (operator) {
-                case "=":  blockMatch = cn == targetNum; break
-                case ">":  blockMatch = cn > targetNum; break
-                case "<":  blockMatch = cn < targetNum; break
-                case "<=": blockMatch = cn <= targetNum; break
-                case ">=": blockMatch = cn >= targetNum; break
-            }
-            if (eq == "!=") blockMatch = !blockMatch
-            logDebug "BlockEval: Room ${roomCode}, Dev ${dev.displayName}, ${attr}: ${cn} ${operator} ${targetNum} (Eq: ${eq}) ? ${blockMatch}"
-        } else {
-            String target = settings[strName]?.toString()?.trim()
-            if (!target) continue
-            String currentVal = dev.currentValue(attr)?.toString()?.trim()
-            blockMatch = (currentVal == target)
-            if (eq == "!=") blockMatch = !blockMatch
-            logDebug "BlockEval: Room ${roomCode}, Dev ${dev.displayName}, ${attr}: '${currentVal}' == '${target}' (Eq: ${eq}) ? ${blockMatch}"
-        }
-
-        if (blockMatch) {
-            return dev.displayName
-        }
+        String blocker = checkBlock(
+            roomDelaySettingName(seqIdx, roomCode, "delayDevice", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayEq", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayAttr", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayValueEnum", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayValueNumber", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayValueString", i),
+            roomDelaySettingName(seqIdx, roomCode, "delayNumOp", i))
+        if (blocker) return blocker
     }
     return null
 }
 
 Boolean isSequenceDelayedForSequence(int seqIdx) {
     if (!(settings["seq_${seqIdx}_seqDelayEnable"] as Boolean)) return false
-    def dev = firstOrNull(settings["seq_${seqIdx}_seqDelayDevice"])
-    if (!dev) return false
-    String attr = settings["seq_${seqIdx}_seqDelayAttr"]?.toString()
-    if (!attr) return false
-    String eq = settings["seq_${seqIdx}_seqDelayEq"]?.toString() ?: "="
+    return checkBlock(
+        "seq_${seqIdx}_seqDelayDevice".toString(),
+        "seq_${seqIdx}_seqDelayEq".toString(),
+        "seq_${seqIdx}_seqDelayAttr".toString(),
+        "seq_${seqIdx}_seqDelayValueEnum".toString(),
+        "seq_${seqIdx}_seqDelayValueNumber".toString(),
+        "seq_${seqIdx}_seqDelayValueString".toString(),
+        "seq_${seqIdx}_seqDelayNumOp".toString()) != null
+}
 
-    def metaAttr = dev.getSupportedAttributes()?.find { it.getName() == attr }
-    if (!metaAttr) return false
+// Single implementation of the "is this blocking device currently blocking?" test.
+// Takes the names of the settings that hold the device config; returns the device's
+// display name if it is blocking, otherwise null.
+String checkBlock(String devName, String eqName, String attrName, String enumName, String numName, String strName, String opName) {
+    def dev = firstOrNull(settings[devName])
+    if (!dev) return null
+    String attr = settings[attrName]?.toString()
+    if (!attr) return null
 
-    String dt = metaAttr.dataType?.toUpperCase() ?: "STRING"
-    def vals = metaAttr.getValues()
+    Map meta = getAttrMeta(dev, attr)
+    if (!meta) return null
 
-    String enumName = "seq_${seqIdx}_seqDelayValueEnum"
-    String numName  = "seq_${seqIdx}_seqDelayValueNumber"
-    String strName  = "seq_${seqIdx}_seqDelayValueString"
-    String opName   = "seq_${seqIdx}_seqDelayNumOp"
+    String eq = settings[eqName]?.toString() ?: "="
+    boolean match = false
+    String desc
 
-    boolean blockMatch = false
-
-    if (vals && vals.size() > 0) {
-        String target = settings[enumName]?.toString()?.trim()
-        if (!target) return false
-        blockMatch = dev.currentValue(attr)?.toString()?.trim() == target
-        if (eq == "!=") blockMatch = !blockMatch
-        return blockMatch
-    }
-
-    if (dt in ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]) {
+    if (meta.numeric && !meta.hasEnum) {
         def rawNum = settings[numName]
-        if (rawNum == null) return false
-        BigDecimal targetNum
-        try { targetNum = rawNum.toString() as BigDecimal } catch (Exception e) { return false }
+        if (rawNum == null) return null
+        BigDecimal target
+        try { target = rawNum.toString() as BigDecimal } catch (Exception e) { return null }
 
-        String operator = settings[opName]?.toString() ?: "="
         def cv = dev.currentValue(attr)
-        if (cv == null) return false
-        BigDecimal cn
-        try { cn = cv.toString() as BigDecimal } catch (Exception e) { return false }
+        if (cv == null) return null
+        BigDecimal cur
+        try { cur = cv.toString() as BigDecimal } catch (Exception e) { return null }
 
-        switch (operator) {
-            case "=":  blockMatch = cn == targetNum; break
-            case ">":  blockMatch = cn > targetNum; break
-            case "<":  blockMatch = cn < targetNum; break
-            case "<=": blockMatch = cn <= targetNum; break
-            case ">=": blockMatch = cn >= targetNum; break
+        String op = settings[opName]?.toString() ?: "="
+        switch (op) {
+            case "=":  match = (cur == target); break
+            case ">":  match = (cur > target); break
+            case "<":  match = (cur < target); break
+            case "<=": match = (cur <= target); break
+            case ">=": match = (cur >= target); break
         }
-        if (eq == "!=") blockMatch = !blockMatch
-        return blockMatch
+        desc = "${cur} ${op} ${target}"
+    } else {
+        String target = (meta.hasEnum ? settings[enumName] : settings[strName])?.toString()?.trim()
+        if (!target) return null
+        String cur = dev.currentValue(attr)?.toString()?.trim()
+        match = (cur == target)
+        desc = "'${cur}' == '${target}'"
     }
 
-    String target = settings[strName]?.toString()?.trim()
-    if (!target) return false
-    blockMatch = dev.currentValue(attr)?.toString()?.trim() == target
-    if (eq == "!=") blockMatch = !blockMatch
-    return blockMatch
+    if (eq == "!=") match = !match
+    logDebug { "BlockEval: ${devName}, ${dev.displayName}, ${attr}: ${desc} (Eq: ${eq}) ? ${match}" }
+    return match ? dev.displayName.toString() : null
 }
 
 void childDeviceButtonHandler(Integer buttonNumber) {
-    logDebug "BUTTON PUSHED: ${buttonNumber}"
+    logDebug { "BUTTON PUSHED: ${buttonNumber}" }
+    Map active = getActiveSequences()
+
     if (buttonNumber == 0) {
-        if (state.activeSequences && state.activeSequences.size() > 0) {
+        if (active.size() > 0) {
             log.warn "Emergency Abort triggered for all active sequences."
-            List<String> seqKeys = state.activeSequences.keySet().toList()
-            for (String seqKey in seqKeys) {
-                def seqState = state.activeSequences[seqKey]
-                if (seqState && seqState.running) {
-                    int currentStep = seqState.step as int
-                    List roomsList = seqState.rooms as List
-                    if (currentStep > 0 && currentStep <= roomsList.size()) {
-                        String cRoomCode = roomsList[currentStep - 1]
-                        Map rData = state.globalRoomMatrix ? state.globalRoomMatrix[cRoomCode.toString()] : null
-                        if (rData) { settings?."vac${rData.vacuumIndex}"?.appDock() }
+            for (String seqKey in active.keySet().toList()) {
+                Map seqState = active[seqKey] as Map
+                Map rData = getCurrentRoomData(seqState)
+                if (rData) {
+                    try { settings?."vac${rData.vacuumIndex}"?.appDock() } catch (Exception e) {
+                        log.error "appDock failed: ${e.message}"
                     }
                 }
                 terminateSequence(seqKey.toInteger(), false)
@@ -1749,26 +1902,15 @@ void childDeviceButtonHandler(Integer buttonNumber) {
 
     if (buttonNumber < 100) return
 
-    Map targetRoomData = state.globalRoomMatrix ? state.globalRoomMatrix[buttonNumber.toString()] : null
+    Map targetRoomData = getRoomMatrix()[buttonNumber.toString()] as Map
     if (!targetRoomData) return
     
     boolean vacBusy = false
-    if (state.activeSequences) {
-        List<String> seqKeys = state.activeSequences.keySet().toList()
-        for (String seqKey in seqKeys) {
-            def seqState = state.activeSequences[seqKey]
-            if (seqState && seqState.running) {
-                int currentStep = seqState.step as int
-                List roomsList = seqState.rooms as List
-                if (currentStep > 0 && currentStep <= roomsList.size()) {
-                    String cRoomCode = roomsList[currentStep - 1]
-                    Map rData = state.globalRoomMatrix[cRoomCode.toString()]
-                    if (rData?.vacuumIndex == targetRoomData.vacuumIndex) {
-                        vacBusy = true
-                        break
-                    }
-                }
-            }
+    for (String seqKey in active.keySet().toList()) {
+        Map rData = getCurrentRoomData(active[seqKey] as Map)
+        if (rData && rData.vacuumIndex == targetRoomData.vacuumIndex) {
+            vacBusy = true
+            break
         }
     }
     
@@ -1781,78 +1923,63 @@ void childDeviceButtonHandler(Integer buttonNumber) {
     if (!targetVacDevice) return
 
     String chosenMopLevel = settings["instantMop_${buttonNumber}"] ?: "DEFAULT"
-    logDebug "BUTTON: Instant Clean ${targetRoomData.roomName} on ${targetRoomData.vacLabel}"
+    logDebug { "BUTTON: Instant Clean ${targetRoomData.roomName} on ${targetRoomData.vacLabel}" }
     updateDashboardHtml("Instant Clean: ${targetRoomData.roomName} (Mop: ${chosenMopLevel})")
-    executeInstantAnnouncement(buttonNumber, targetRoomData.roomName, targetRoomData.vacLabel)
+    executeInstantAnnouncement(buttonNumber, targetRoomData.roomName as String, targetRoomData.vacLabel as String)
 
     try {
         targetVacDevice.appRoomClean(targetRoomData.nativeRoomId.toString(), chosenMopLevel)
-    } catch (Exception e) {}
+    } catch (Exception e) {
+        log.error "Instant clean failed for ${targetRoomData.roomName}: ${e.message}"
+    }
 }
 
 void executeStepAnnouncement(int seqIdx, String roomCode, String roomName, String vacName) {
     def spk = firstOrNull(settings["seq_${seqIdx}_speechDevice_${roomCode}"])
     if (!spk) {
-        logDebug "SPEECH: No speaker configured for sequence ${seqIdx}, room ${roomCode}."
+        logDebug { "SPEECH: No speaker configured for sequence ${seqIdx}, room ${roomCode}." }
         return
     }
-    
     String safeRoomName = roomName ? roomName.toString() : "the room"
     String safeVacName = vacName ? vacName.toString() : "The vacuum"
-    String msg = "${safeVacName} is cleaning the ${safeRoomName}"
-    String command = (settings.echoCommand ?: "speak").trim().toLowerCase()
-
-    logDebug "SPEECH: Announcing to ${spk.displayName}: '${msg}' (command: ${command})"
-    try { 
-        if (command == "speakmessage") spk.speakMessage(msg) else spk.speak(msg)
-    } catch (Exception e) {
-        log.error "Speech failed on ${spk.displayName}: ${e.message}"
-    }
+    announce(spk, "${safeVacName} is cleaning the ${safeRoomName}".toString())
 }
 
 void executeInstantAnnouncement(Integer buttonNumber, String roomName, String vacName) {
     def spk = firstOrNull(settings["instantSpeech_${buttonNumber}"])
     if (!spk) {
-        logDebug "SPEECH: No instant-clean speaker configured for button ${buttonNumber}."
+        logDebug { "SPEECH: No instant-clean speaker configured for button ${buttonNumber}." }
         return
     }
-    
     String safeRoomName = roomName ? roomName.toString() : "the room"
     String safeVacName = vacName ? vacName.toString() : "The vacuum"
-    String msg = "${safeVacName} is cleaning the ${safeRoomName}"
-    String command = (settings.echoCommand ?: "speak").trim().toLowerCase()
-
-    logDebug "SPEECH: Instant clean announcing to ${spk.displayName}: '${msg}' (command: ${command})"
-    try { 
-        if (command == "speakmessage") spk.speakMessage(msg) else spk.speak(msg)
-    } catch (Exception e) {
-        log.error "Speech failed on ${spk.displayName}: ${e.message}"
-    }
+    announce(spk, "${safeVacName} is cleaning the ${safeRoomName}".toString())
 }
 
 void updateDashboardHtml(String statusMessage) {
-    def childDevice = getChildDevice("rr_scheduler_child_" + app.id)
+    def childDevice = getTile()
     if (!childDevice) return
-    String formattedHtml = "<div style='font-size:14px; font-family:sans-serif; padding:5px;'><div style='color:#1a77c9; font-weight:bold; margin-bottom:4px;'>Status:</div><div style='background:#f5f5f5; border-left:3px solid #1a77c9; padding:6px; border-radius:3px;'>${statusMessage}</div></div>"
+    if (state.lastStatusMsg == statusMessage) return
+    state.lastStatusMsg = statusMessage
+
+    // Compact markup keeps the attribute well under the 1024-char dashboard limit
+    String formattedHtml = "<div style='font:14px sans-serif;padding:5px'><b style='color:#1a77c9'>Status:</b><div style='background:#f5f5f5;border-left:3px solid #1a77c9;padding:6px;border-radius:3px;margin-top:4px'>${statusMessage}</div></div>"
     childDevice.sendEvent(name: "schedulerStatus", value: formattedHtml)
-    logDebug "DASHBOARD STATUS UPDATE: ${statusMessage}"
+    logDebug { "DASHBOARD STATUS UPDATE: ${statusMessage}" }
 }
 
 void terminateSequence(Integer seqIdx, Boolean regularCompletion = true) {
-    logDebug "TERMINATE: seq=${seqIdx}, regular=${regularCompletion}"
+    logDebug { "TERMINATE: seq=${seqIdx}, regular=${regularCompletion}" }
     String seqKey = seqIdx.toString()
-    def seqState = state.activeSequences?.get(seqKey)
+    Map seqState = getActiveSequences()[seqKey] as Map
 
     if (seqState?.startedRoomCode) {
         String rCode = seqState.startedRoomCode.toString()
-        Map rData = state.globalRoomMatrix ? state.globalRoomMatrix[rCode] : null
-        String rName = rData?.roomName ?: rCode
-        addChildHistory(rName, "canceled")
+        Map rData = getRoomMatrix()[rCode] as Map
+        addChildHistory((rData?.roomName ?: rCode) as String, "canceled")
     }
 
-    if (state.activeSequences?.containsKey(seqKey)) {
-        state.activeSequences.remove(seqKey)
-    }
+    removeActiveSequence(seqKey)
     refreshVacuumErrors()
     updateVisualLights()
     
@@ -1861,9 +1988,10 @@ void terminateSequence(Integer seqIdx, Boolean regularCompletion = true) {
 }
 
 void compileAndPublishSequenceList() {
-    def childDevice = getChildDevice("rr_scheduler_child_" + app.id)
+    def childDevice = getTile()
     if (!childDevice) return
     
+    Map matrix = getRoomMatrix()
     int totalSeqs = (settings["numSequences"] ?: 1) as int
     Map vacLists = [1:[], 2:[], 3:[], 4:[], 5:[]]
 
@@ -1871,22 +1999,7 @@ void compileAndPublishSequenceList() {
         if (settings["seqEnabled_${s}"] == false) continue
 
         String seqName = getSeqName(s)
-        List roomsList = normalizeToList(settings["seqRooms_${s}"])
-        
-        List roomObjs = []
-        roomsList.eachWithIndex { code, idx ->
-            def orderVal = settings["seq_${s}_order_${code}"]
-            int orderNum = idx + 1
-            if (orderVal != null) {
-                try { orderNum = orderVal.toString().toInteger() } catch (Exception e) {}
-            }
-            roomObjs << [ code: code, order: orderNum, origIdx: idx ]
-        }
-        roomObjs.sort { a, b -> 
-            if (a.order == b.order) return a.origIdx <=> b.origIdx
-            return a.order <=> b.order 
-        }
-        List sortedRoomCodes = roomObjs.collect { it.code }
+        List<String> sortedRoomCodes = getSortedRooms(s)
 
         def rawTime = settings["seqTime_${s}"]
         List daysList = normalizeToList(settings["seqDays_${s}"])
@@ -1907,9 +2020,9 @@ void compileAndPublishSequenceList() {
 
         Map vacRooms = [:]
         sortedRoomCodes.each { roomCode ->
-            Map roomMeta = state.globalRoomMatrix ? state.globalRoomMatrix[roomCode.toString()] : null
+            Map roomMeta = matrix[roomCode] as Map
             if (roomMeta) {
-                int vIdx = roomMeta.vacuumIndex
+                int vIdx = roomMeta.vacuumIndex as int
                 if (vIdx > 5) vIdx = 5
                 if (!vacRooms[vIdx]) vacRooms[vIdx] = []
                 vacRooms[vIdx] << roomCode
@@ -1917,39 +2030,47 @@ void compileAndPublishSequenceList() {
         }
 
         vacRooms.each { vIdx, rooms ->
-            String vacLabel = state.globalRoomMatrix[rooms[0].toString()]?.vacLabel ?: "Vac ${vIdx}"
-            String block = "<b>${seqName} (${vacLabel})</b><br>Scheduled: ${scheduleText}<br>"
+            String vacLabel = matrix[rooms[0].toString()]?.vacLabel ?: "Vac ${vIdx}"
+            StringBuilder block = new StringBuilder("<b>${seqName} (${vacLabel})</b><br>Scheduled: ${scheduleText}<br>")
             rooms.each { roomCode ->
-                Map roomMeta = state.globalRoomMatrix[roomCode.toString()]
-                boolean delayOn = settings["seq_${s}_delayEnable_${roomCode}"] as Boolean
+                Map roomMeta = matrix[roomCode.toString()] as Map
                 String delayStr = ""
-                if (delayOn) {
+                if (settings["seq_${s}_delayEnable_${roomCode}"] as Boolean) {
                     int count = (settings["seq_${s}_delayCount_${roomCode}"] ?: 1) as int
                     List<String> devNames = []
                     for (int i = 1; i <= count; i++) {
-                        String suffix = (i == 1) ? "" : "_${i}"
-                        def dev = firstOrNull(settings["seq_${s}_delayDevice${suffix}_${roomCode}"])
-                        if (dev) devNames << dev.displayName
+                        def dev = firstOrNull(settings[roomDelaySettingName(s, roomCode.toString(), "delayDevice", i)])
+                        if (dev) devNames << dev.displayName.toString()
                     }
                     if (devNames.size() > 0) {
                         delayStr = " [delay: ${devNames.join(', ')}]"
                     }
                 }
-                block += "- ${roomMeta.roomName}${delayStr}<br>"
+                block.append("- ${roomMeta.roomName}${delayStr}<br>")
             }
-            block += "<br>"
-            vacLists[vIdx] << block
+            block.append("<br>")
+            vacLists[vIdx] << block.toString()
         }
     }
 
-    if (state.sentVacLists == null) state.sentVacLists = [:]
+    // Only send events when content changed (hash compare)
+    Map sent = new HashMap((state.sentVacLists ?: [:]) as Map)
+    boolean changed = false
     for (int i = 1; i <= 5; i++) {
-        if (vacLists[i].size() > 0) {
-            childDevice.sendEvent(name: "sequenceListVac${i}", value: vacLists[i].join(""))
-            state.sentVacLists[i] = true
-        } else if (state.sentVacLists[i]) {
+        String key = i.toString()
+        String content = (vacLists[i] as List).join("")
+        if (content) {
+            String h = content.hashCode().toString()
+            if (sent[key] != h) {
+                childDevice.sendEvent(name: "sequenceListVac${i}", value: content)
+                sent[key] = h
+                changed = true
+            }
+        } else if (sent[key]) {
             childDevice.sendEvent(name: "sequenceListVac${i}", value: "")
-            state.sentVacLists[i] = false
+            sent[key] = ""
+            changed = true
         }
     }
+    if (changed) state.sentVacLists = sent
 }
