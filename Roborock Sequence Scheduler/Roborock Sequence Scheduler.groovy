@@ -81,6 +81,8 @@ Version History:
  *      - Tile events only sent when value changed; smaller status HTML
  *      - Attribute metadata cached; duplicate block-evaluation, room-sort and setting-cleanup code consolidated
  *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
+ *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
+ *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
  **/
 
 
@@ -1073,7 +1075,12 @@ boolean turnLightOff(light) {
     return false
 }
 
-void updateVisualLights() {
+// One-shot follow-up after a light command: re-checks the bulb and resends if it didn't take
+void verifyLights() {
+    updateVisualLights(true)
+}
+
+void updateVisualLights(boolean verifyPass = false) {
     int numVacs = (settings["numVacs"] ?: 0) as int
     if (numVacs <= 0) return
 
@@ -1137,6 +1144,7 @@ void updateVisualLights() {
     // Apply, but only when something actually changed
     Map last = new HashMap((state.lastLight ?: [:]) as Map)
     boolean cacheChanged = false
+    boolean sentCmd = false
     Set<String> done = new HashSet<String>()
 
     for (int i = 1; i <= numVacs; i++) {
@@ -1159,7 +1167,16 @@ void updateVisualLights() {
         }
 
         String sig = (st == "off") ? "off" : "${st}:${hue}:${level}".toString()
-        if (last[lid] == sig) continue
+        // Trust the bulb's reported switch state over our cache, so a dropped command gets retried.
+        // (Reading the attribute is a local hub read; no radio traffic.)
+        String sw = light.currentValue("switch")?.toString()
+        boolean looksApplied
+        if (st == "off") {
+            looksApplied = (sw == "off") || (sw == null && last[lid] == sig)
+        } else {
+            looksApplied = (last[lid] == sig) && (sw != "off")
+        }
+        if (looksApplied) continue
 
         boolean ok = false
         try {
@@ -1175,10 +1192,14 @@ void updateVisualLights() {
         if (ok) {
             last[lid] = sig
             cacheChanged = true
-            logDebug { "LIGHT: ${light.displayName} -> ${sig}" }
+            sentCmd = true
+            logDebug { "LIGHT: ${light.displayName} -> ${sig} (switch was '${sw}')" }
         }
     }
     if (cacheChanged) state.lastLight = last
+    // Re-verify once, 20s later. The verify pass never schedules another, so this can't loop.
+    if (sentCmd && !verifyPass) runIn(20, "verifyLights")
+    if (verifyPass && sentCmd) log.warn "RR-Scheduler: a light did not match its desired state after the first command; resent"
 }
 
 // ---------------------------------------------------------------------------
