@@ -51,9 +51,8 @@
 
   * SunCalc Illuminance Driver - Initial Release
 
-  * V1.0.0-beta - 02-28-26 - Functioning beta version with Calculated Illuminance, Sensor Illuminance, Condition Calcs, and Contact Sensor features.
-  * V1.0.1 - 03/01/26 - Adding of minAltitude setting for conditions caused a Bug in setting contact sensor - fixed. Also bumped power down by 1 for < 8 altitide.
-                        Fixed Cloudy sunCondition not being added the conditions list. 
+  * Version 1.0.0-beta - 02-28-26 - Functioning beta version with Calculated Illuminance, Sensor Illuminance, Condition Calcs, and Contact Sensor features. 
+  * V1.1.0 - 05-26-26 - Added preference to turn off scaling. Scaling was not needed as we went into summer, that is a low sun altitude effect.  Scaling needs time-of-year adjustments
  */
 
 metadata {
@@ -77,6 +76,11 @@ metadata {
         attribute "sensorPercent", "string"
         attribute "contact", "enum"
 
+        // Testing attributes ***************************************************
+        //attribute "test2", "number"
+        //attribute "test4", "number"
+        //attribute "test5", "number"
+
         command "refresh"
         command "setSensorIlluminance",[[name:"Sensor Illuminance",type: "NUMBER", description: "Set External Sensor Illuminance Value"]]       
         command "clearListValues"
@@ -94,11 +98,12 @@ metadata {
             input "incidenceAngle", "number", title: "Surface Incidence Angle (degrees)", description: "0=horizontal, 90=vertical. Set this to match the angle of your lux sensor, so the calculations will match.  Most Weather Stations look straight up at 0 degrees.", required: true, defaultValue: 0, range: "0..90"
         }
         section("Sensor Illuminance Settings") {
-            input "calibrationFactor", "number", title: "Lux Calibration Factor", description: "Multiplier to illuminance based on raw lux (e.g., 1.1 = +10%, 1.0 = no correction). Negative values are allowd (e.g., -1.1 = -10%) ). This should be used to calibrate noon illuminance value when sunny.", required: true, defaultValue: 1.0, range: "-5.01..5.01"
+            input "calibrationFactor", "number", title: "Lux Calibration Factor", description: "Multiplier to illuminance based on raw lux (e.g., 1.1 = +10%, 1.0 = no correction). Negative values are allowd (e.g., -1.1 = -10%) ). This should be used to calibrate noon illuminance value when sunny.", required: true, defaultValue: 1.0, range: "-5.0..5.0"
             input "autoCalibrate", "bool", title: "Auto Calibrate.", description: "Turn this on somewhere around Noon on a totally clear sunny day. It will calculate and set the Lux Calibration Factor using the current Lux value of sensor and expected Lux (experimental)", required: true, defaultValue: false
             input "scalingChangeRate", "number", title: "Power for the exponential scaling factor", description: "Rate to scale adjusted lux % as altitude gets bigger or smaller. A lower value will push the adjusted lux % down lower at low altitudes and high noon", required: true, defaultValue: 8.0, range: "1..25"
             input "maxAltitude", "number", title: "Max Altitude to use for low Altitude scaling factor", description: "The Max altitude value that is used in the low altitude scaling equaltion. Higher max altitude will result in the low altitude scaling factor kicking in at higher altitudes. ", required: true, defaultValue: 35.0, range: "10..95"
             input "noonMultiplier", "number", title: "Noon Altitude multiplier for scaling factor", description: "Adjusts the Noon altitude multiplier that is used in the scaling equaltion at noon. Higher Noon Multiplier will result in noon scaling factor kicking in at higher altitudes. ", required: true, defaultValue: 1.9, range: "1..5"
+            input "useScaling", "bool", title: "Enable LUX scaling",defaultValue: false
         }
         section("Sky Condition Settings") {
             input "minAltitude", "number", title: "The Altitude to stop calculating Conditions", description: "Below 6.5 degree altitude, condition calcs are not very accurate. Below this altitude, conditions change to period names", required: true, defaultValue: 6.5, range: "2..8"
@@ -413,6 +418,13 @@ def setSensorIlluminance(lux) {
     }     
 }
 
+// use the updated sensor lux and caluclated illuminance to set and update conditions
+/* def setConditions(illuminance, lux, altitude) {
+    //def difference = illuminance - lux
+    
+    
+} */
+
 /*
 * -- Set Current Condition  --
 */ 
@@ -426,7 +438,7 @@ def updateConditions(altitude) {
     if (logEnable) logDebug("altitude ${altitude}") 
     def minAltitude = settings?.minAltitude.toFloat()
 
-    // when conditions cannot be calculated below minAltitude, condition is set as the time period name, based on altitude and oscillation
+    // when conditions cannot be calculated below 6.5 altitude, condition is set as the time period name, based on altitude and oscillation
     if (altitude >= minAltitude) {
         condition = determineCloudConditions(altitude)    // calculate condition from lux sensor and calculated lux at higher altitudes
     } else if (altitude >= 1.0) { 
@@ -494,7 +506,7 @@ def determineCloudConditions(altitude) {
     if (logEnable) logDebug("Sun Condition is ${sunCondition}")   
 
     // add to condition lists and get modifier from cloudy percentage
-    if (sunCondition == "Diminished Light" || sunCondition == "Mostly Cloudy" || sunCondition == "Cloudy") {addConditionToList("Cloudy")} 
+    if (sunCondition == "Diminished Light" || sunCondition == "Mostly Cloudy") {addConditionToList("Cloudy")} 
     if (sunCondition == "Sunny" || sunCondition == "Partly Sunny") {addConditionToList("Sunny")}
     def cloudPercent = getCondtionPercentage()
     
@@ -514,6 +526,11 @@ def determineCloudConditions(altitude) {
     
     // Set Contact Sensor
     if (altitude > settings?.minAltitude.toFloat()) {setContactSensor(sensorPercent, condition)} else {setContact("open")}
+
+    // testing - REMOVE
+/*     sendEvent(name: "test2", value: rawPercent)
+    sendEvent(name: "test4", value: sensorPercent)
+    sendEvent(name: "test5", value: factor) */
 
     return condition
 }
@@ -557,10 +574,14 @@ def getConditionValue(sky) {
  * Lux decreases as altitude decreases, with an altitude decrease around high noon
 */
 def getLuxAltitudeFactor(altitude)  {
+
+    // Return 1.0 as factor is not using scaling in preferences
+    if (!settings?.useScaling) {logDebug("Not using scaling, returning 1.0 for scale factor"); return 1.0}
+
     def noonAltitude = getSolarNoonPosition().altitude
     if (logEnable) logDebug("noonAltitude is ${noonAltitude}")
 
-    // setetings
+    // settings
     def maxAltitude = settings?.maxAltitude.toFloat()
     def power = settings?.scalingChangeRate.toFloat()
     def noonMultiplier = settings?.noonMultiplier.toFloat()
@@ -574,7 +595,6 @@ def getLuxAltitudeFactor(altitude)  {
     else if (altitude <= 8.0) {preFactor = Math.pow(1 - (altitude / (maxAltitude + 0.5)), (power - 1.0)); if (logEnable) logDebug("lowest - preFactor is ${preFactor}")}
 
     def factor = 1 - preFactor; if (logEnable) logDebug("Factor is ${factor}")
-
     return factor
 }
 
@@ -671,6 +691,7 @@ def addCalulatedLuxToList(lux) {
     if (state.luxList.size() > numValues) {
         // Keep the list to peference size by removing front elements
         def over = state?.luxList.size() - numValues
+        //if (logEnable) logDebug("Lux list size over by ${over}")
         if (over == 1) {state.luxList.removeAt(0)}
         else {
             for (int ct=0; ct < over; ct++) {
@@ -695,6 +716,7 @@ def addConditionToList(condition) {
     if (state.conditionList.size() > numValues) {
         // Keep the list to peference size by removing front elements
         def over = state?.conditionList.size() - numValues
+        //if (logEnable) logDebug("condition list size over by ${over}")
         if (over == 1) {state.conditionList.removeAt(0)}
         else {
             for (int ct=0; ct < over; ct++) {
@@ -719,6 +741,7 @@ def addSkyConditionToList(condition) {
     if (state.skyConditionList.size() > numValues) {
         // Keep the list to peference size by removing front elements
         def over = state?.skyConditionList.size() - numValues
+        //if (logEnable) logDebug("condition list size over by ${over}")
         if (over == 1) {state.skyConditionList.removeAt(0)}
         else {
             for (int ct=0; ct < over; ct++) {
