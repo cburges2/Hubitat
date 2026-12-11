@@ -83,6 +83,7 @@ Version History:
  *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
  *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
  *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
+ *  v. 3.2 Now works with the Roborock integration drivers by JDThomas as well. 
  **/
 
 
