@@ -81,9 +81,16 @@ Version History:
  *      - Tile events only sent when value changed; smaller status HTML
  *      - Attribute metadata cached; duplicate block-evaluation, room-sort and setting-cleanup code consolidated
  *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
+ *  v. 3.3 - 11/27/26 - Selectable vacuum driver (first setting): "Roborock Robot Vacuum" (Bloodtick Jones, default) or
+ *      "Roborock Vacuum" (JDThomas local integration). Driver-specific calls go through helpers:
+ *      rooms -> roomsList (parsed from "( Name: id )" text), cleanArea -> "cleanArea (sq ft)" (m2 converted),
+ *      appRoomClean -> vacuumRooms, appDock -> vacuumControl("Dock"), app_start_collect_dust -> dockControl("Empty Bin").
+ *      Added SMART as a JDThomas mop level. ("charged" is deliberately NOT a room-finished state: the vac can sit
+ *      in "charging" for a long time, and the room is done when it first docks/starts charging.)
+ *  v. 3.2 - 11/16/26 - Fix MissingPropertyException: Hubitat events have no 'oldValue'. This aborted vacuumErrorHandler
+ *      and healthStatusHandler before the error map/light were updated. Previous error value now comes from stored state.
  *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
  *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
- *  v. 3.2 Now works with the Roborock integration drivers by JDThomas as well. 
  **/
 
 
@@ -96,8 +103,15 @@ import groovy.transform.Field
 // ---------------------------------------------------------------------------
 
 @Field static final List<String> NUMERIC_TYPES = ["NUMBER", "INTEGER", "FLOAT", "DOUBLE", "BIGDECIMAL", "LONG"]
+// States that mean the vac is back on its dock (= room finished). The JDThomas driver reports "charging" on docking.
+// Its later "charged" state (battery reached 100%) is intentionally not listed: it can arrive long after the room finished.
 @Field static final List<String> DOCK_STATES = ["charging", "docked", "charging_complete"]
 @Field static final List<String> MOP_LEVELS = ["DEFAULT", "AUTO", "CUSTOM", "OFF", "LOW", "MEDIUM", "HIGH"]
+@Field static final List<String> MOP_LEVELS_JDTHOMAS = ["DEFAULT", "AUTO", "SMART", "CUSTOM", "OFF", "LOW", "MEDIUM", "HIGH"]
+@Field static final Map<String, String> DRIVER_TYPES = [
+    bloodtick: "Roborock Robot Vacuum (Bloodtick Jones)",
+    jdthomas  : "Roborock Vacuum (JDThomas)"
+]
 @Field static final List<String> CLEAR_ERROR_VALUES = ["", "0", "none", "no error", "no_error", "clear", "cleared", "ok", "normal", "false"]
 @Field static final List<String> TRANSIENT_ERROR_TEXT = [
     "wifi offline", "wifi is offline", "wifi disconnected",
@@ -366,6 +380,111 @@ Map getAttrInfo(dev, String selectedAttr) {
     return info
 }
 
+// ---------------------------------------------------------------------------
+// Driver abstraction: Bloodtick Jones "Roborock Robot Vacuum" vs JDThomas "Roborock Vacuum"
+// All driver-specific attribute names and commands go through these helpers.
+//   Bloodtick: rooms (JSON), cleanArea, appRoomClean(), appDock(), execute("app_start_collect_dust")
+//   JDThomas:   roomsList ("( Kitchen: 1 ) ( Hall: 2 )"), "cleanArea (sq ft)", vacuumRooms(),
+//              vacuumControl("Dock"), dockControl("Empty Bin")
+// ---------------------------------------------------------------------------
+
+String getDriverType() {
+    String t = settings?.driverType?.toString()
+    if (t == "jdthoma") t = "jdthomas"   // value saved by the earlier v3.3 draft with the misspelled key
+    return DRIVER_TYPES.containsKey(t) ? t : "bloodtick"   // existing installs have no setting: keep Bloodtick
+}
+
+boolean isJDThomas() {
+    return getDriverType() == "jdthomas"
+}
+
+List<String> getMopLevels() {
+    return isJDThomas() ? MOP_LEVELS_JDTHOMAS : MOP_LEVELS
+}
+
+String getRoomsAttrName() {
+    return isJDThomas() ? "roomsList" : "rooms"
+}
+
+// Returns [nativeRoomId(String): roomName]; an empty map if the vac reports no rooms;
+// null if the attribute has no value yet. May throw on unparseable Bloodtick JSON.
+Map getVacRooms(vac) {
+    def raw = vac.currentValue(getRoomsAttrName())
+    if (raw == null || raw.toString().trim() == "") return null
+
+    if (isJDThomas()) {
+        String s = raw.toString().trim()
+        Map out = [:]
+        if (s.equalsIgnoreCase("none")) return out
+        // Format: ( Kitchen: 1 ) ( Front Hall: 2 ) ( Dining room: 3 )
+        def mt = (s =~ /\(\s*(.+?)\s*:\s*(\d+)\s*\)/)
+        while (mt.find()) {
+            out[mt.group(2)] = mt.group(1)
+        }
+        return out
+    }
+
+    Map parsed = (raw instanceof Map) ? raw : (new JsonSlurper().parseText(raw.toString()) as Map)
+    Map out = [:]
+    parsed?.each { k, v -> out[k.toString()] = v }
+    return out
+}
+
+// Area cleaned by the last run in square feet, or null if the vac reports none.
+BigDecimal getCleanAreaSqFt(vac) {
+    if (!isJDThomas()) {
+        def v = vac.currentValue("cleanArea")
+        if (v == null) return null
+        try { return v.toString() as BigDecimal } catch (Exception e) { return null }
+    }
+
+    // JDThomas names the attribute after its unit and keeps only one of them
+    for (String name in ["cleanArea (sqft)", "cleanArea (sq ft)", "cleanArea (ft²)", "cleanArea"]) {
+        def v = null
+        try { v = vac.currentValue(name) } catch (Exception e) { }
+        if (v != null) {
+            try { return v.toString() as BigDecimal } catch (Exception e) { }
+        }
+    }
+    // Hub in metric mode: the driver reports square meters instead. Convert so the SqFt limit still applies.
+    for (def attr in (vac.getSupportedAttributes() ?: [])) {
+        String name = attr.getName()
+        if (!name.startsWith("cleanArea")) continue
+        def v = vac.currentValue(name)
+        if (v == null) continue
+        try {
+            BigDecimal n = v.toString() as BigDecimal
+            String unit = name.toLowerCase().substring("cleanarea".length())
+            return unit.contains("ft") ? n : (n * 10.7639)
+        } catch (Exception e) { }
+    }
+    return null
+}
+
+void vacRoomClean(vac, String roomId, String mop) {
+    if (isJDThomas()) {
+        vac.vacuumRooms(roomId, mop)
+    } else {
+        vac.appRoomClean(roomId, mop)
+    }
+}
+
+void vacDock(vac) {
+    if (isJDThomas()) {
+        vac.vacuumControl("Dock")
+    } else {
+        vac.appDock()
+    }
+}
+
+void vacEmptyBin(vac) {
+    if (isJDThomas()) {
+        vac.dockControl("Empty Bin")
+    } else {
+        vac.execute("app_start_collect_dust")
+    }
+}
+
 void announce(spk, String msg) {
     String command = (settings.echoCommand ?: "speak").toString().trim().toLowerCase()
     logDebug { "SPEECH: Announcing to ${spk.displayName}: '${msg}' (command: ${command})" }
@@ -395,6 +514,11 @@ def mainPage() {
         install: true,
         uninstall: true
     ) {
+        section("Robot Driver Type") {
+            input (name: "driverType", type: "enum", title: "Which driver do your vacuum devices use?", options: DRIVER_TYPES, defaultValue: "bloodtick", required: true, submitOnChange: true)
+            paragraph "<i style='font-size:12px; color:#666;'>After changing this, re-select your vacuum devices if needed, review the rooms chosen in each sequence (room IDs can differ between drivers), then press Done.</i>"
+        }
+
         section("App Name") {
             label title: "Assign Name", required: false
         }
@@ -449,7 +573,7 @@ void buildVacuumSetupSection(int numVacs) {
 
 // Called from mainPage: rebuild only if the set of selected vacuums changed (or matrix is empty)
 void ensureRoomMatrix(int numVacs) {
-    String sig = "${numVacs}:"
+    String sig = "${getDriverType()}|${numVacs}:"
     for (int i = 1; i <= numVacs; i++) {
         sig += "${settings?."vac${i}"?.id ?: '-'},"
     }
@@ -459,7 +583,7 @@ void ensureRoomMatrix(int numVacs) {
 }
 
 void buildGlobalMatrixEngine(int numVacs) {
-    String sig = "${numVacs}:"
+    String sig = "${getDriverType()}|${numVacs}:"
     int numChosen = 0
     for (int i = 1; i <= numVacs; i++) {
         def v = settings?."vac${i}"
@@ -502,18 +626,15 @@ void buildGlobalMatrixEngine(int numVacs) {
             continue
         }
 
-        def roomsRaw = vac.currentValue("rooms")
-        if (!roomsRaw) {
-            logDebug { "Vac${i} has no 'rooms' attribute (not auth-errored; will skip)" }
-            continue
-        }
-
         Map numKeyMap = null
         try {
-            if (roomsRaw instanceof Map) { numKeyMap = roomsRaw }
-            else { numKeyMap = new JsonSlurper().parseText(roomsRaw.toString()) as Map }
+            numKeyMap = getVacRooms(vac)
         } catch (Exception e) {
-            log.error "Failed to parse rooms attribute for vac${i}: ${e.message}"
+            log.error "Failed to parse '${getRoomsAttrName()}' attribute for vac${i}: ${e.message}"
+            continue
+        }
+        if (numKeyMap == null) {
+            logDebug { "Vac${i} has no '${getRoomsAttrName()}' value (not auth-errored; will skip)" }
             continue
         }
         if (!numKeyMap) continue
@@ -641,7 +762,7 @@ void buildSequenceConfigSection() {
                         paragraph "<div style='border-top: 1px dotted #aaa; margin-top: 15px; padding-top: 10px;'><b style='font-size:16px; color:#333;'>Room: ${roomMeta.roomName} (${roomMeta.vacLabel})</b></div>"
 
                         input(name: "seq_${s}_order_${roomCode}", type: "enum", title: "Clean Order", options: orderOptions, defaultValue: "${idx + 1}", width: 2)
-                        input (name: "seq_${s}_mop_${roomCode}", type: "enum", title: "Mop Level", options: MOP_LEVELS, defaultValue: "DEFAULT", width: 3)
+                        input (name: "seq_${s}_mop_${roomCode}", type: "enum", title: "Mop Level", options: getMopLevels(), defaultValue: "DEFAULT", width: 3)
                         input (name: "seq_${s}_speechDevice_${roomCode}", type: "capability.speechSynthesis", title: "Speaker (empty = silent)", width: 7)
 
                         buildRoomDelayInputs(s, roomCode.toString(), roomMeta)
@@ -762,7 +883,7 @@ void buildInstantMopOverrideSection() {
     section("Instant Clean - Mop & Speaker Overrides") {
         paragraph "Per-room mop level and speaker for instant-push dashboard buttons. Leave speaker blank for silent."
         matrix.each { codeKey, data ->
-            input (name: "instantMop_${data.buttonCode}", type: "enum", title: "Mop Level [Code ${data.buttonCode}: ${data.roomName}]", options: MOP_LEVELS, defaultValue: "DEFAULT", width: 6)
+            input (name: "instantMop_${data.buttonCode}", type: "enum", title: "Mop Level [Code ${data.buttonCode}: ${data.roomName}]", options: getMopLevels(), defaultValue: "DEFAULT", width: 6)
             input (name: "instantSpeech_${data.buttonCode}", type: "capability.speechSynthesis", title: "Speaker [Code ${data.buttonCode}: ${data.roomName}]", width: 6)
         }
     }
@@ -898,7 +1019,7 @@ def initialize() {
         subscribe(vacDevice, "error", "vacuumErrorHandler")
         subscribe(vacDevice, "dockError", "vacuumErrorHandler")
         subscribe(vacDevice, "healthStatus", "healthStatusHandler")
-        subscribe(vacDevice, "rooms", "roomsChangedHandler")
+        subscribe(vacDevice, getRoomsAttrName(), "roomsChangedHandler")
 
         def currentState = vacDevice.currentValue("state")?.toString() ?: ""
         if (isAuthErrorValue(currentState)) {
@@ -1209,12 +1330,11 @@ void updateVisualLights(boolean verifyPass = false) {
 
 void healthStatusHandler(evt) {
     String newStatus = evt.value?.toString()?.trim()?.toLowerCase() ?: ""
-    String oldStatus = evt.oldValue?.toString()?.trim()?.toLowerCase() ?: ""
 
     int vacIdx = getVacIdx(evt)
     def vac = (vacIdx > 0) ? settings["vac${vacIdx}"] : null
 
-    logDebug { "HEALTH-EVT: ${vac?.displayName ?: evt.deviceId} healthStatus '${oldStatus}' -> '${newStatus}' (vac idx ${vacIdx})" }
+    logDebug { "HEALTH-EVT: ${vac?.displayName ?: evt.deviceId} healthStatus -> '${newStatus}' (vac idx ${vacIdx})" }
 
     if (vacIdx == -1) return
 
@@ -1496,13 +1616,13 @@ void executeSequenceEngine(Map data) {
 
     String mopConfig = settings["seq_${seqIdx}_mop_${currentRoomCode}"] ?: "DEFAULT"
     try {
-        targetVacDevice.appRoomClean(roomData.nativeRoomId.toString(), mopConfig)
+        vacRoomClean(targetVacDevice, roomData.nativeRoomId.toString(), mopConfig)
         addChildHistory(roomData.roomName as String, "started")
         seqState.startedRoomCode = currentRoomCode
         seqState.lastStartedAt = now()
         putActiveSequence(seqKey, seqState)
     } catch (Exception e) {
-        log.error "appRoomClean failed for room ${roomData.roomName}: ${e.message}"
+        log.error "Room clean command failed for room ${roomData.roomName}: ${e.message}"
         scheduleEngine(seqIdx, targetStep + 1, 5, runId)
     }
 }
@@ -1517,11 +1637,10 @@ void roomFinished(int seqIdx, Map seqState, Map roomData, vac) {
 
     boolean autoEmpty = settings["vac${vIdx}AutoEmpty"] ?: false
     if (autoEmpty && vac) {
-        def areaStr = vac.currentValue("cleanArea")
-        if (areaStr != null) {
-            BigDecimal area = 0
-            try { area = areaStr.toString() as BigDecimal } catch (Exception e) { }
-            
+        BigDecimal areaSqFt = getCleanAreaSqFt(vac)
+        if (areaSqFt != null) {
+            BigDecimal area = areaSqFt
+
             BigDecimal currentTotal = (state."vac${vIdx}TotalSqFt" ?: 0) as BigDecimal
             currentTotal += area
             
@@ -1529,7 +1648,7 @@ void roomFinished(int seqIdx, Map seqState, Map roomData, vac) {
             
             if (currentTotal >= limit) {
                 logDebug { "VAC-STATE: Auto-empty threshold reached (${currentTotal} >= ${limit}). Triggering dust collection." }
-                try { vac.execute("app_start_collect_dust") } catch (Exception e) { }
+                try { vacEmptyBin(vac) } catch (Exception e) { log.error "Empty bin command failed on ${vac.displayName}: ${e.message}" }
                 currentTotal = 0
             }
             state."vac${vIdx}TotalSqFt" = currentTotal
@@ -1704,7 +1823,8 @@ void delayDeviceChangeHandler(evt) {
 void vacuumErrorHandler(evt) {
     String attr = evt.name?.toString() ?: "?"
     String newVal = evt.value?.toString()?.trim() ?: ""
-    String oldVal = evt.oldValue?.toString()?.trim() ?: ""
+    // Hubitat events have no oldValue property; the previous value is whatever we had stored for this attribute
+    String oldVal = ""
 
     int vacIdx = getVacIdx(evt)
     def vac = (vacIdx > 0) ? settings["vac${vacIdx}"] : null
@@ -1713,6 +1833,7 @@ void vacuumErrorHandler(evt) {
     if (vacIdx != -1) {
         // copy -> modify -> reassign: in-place mutation of a state map does not reliably persist
         Map m = new HashMap((state."vac${vacIdx}Errors" ?: [:]) as Map)
+        oldVal = m[attr]?.toString() ?: ""
 
         if (isClearErrorValue(newVal)) {
             m.remove(attr)
@@ -1912,8 +2033,11 @@ void childDeviceButtonHandler(Integer buttonNumber) {
                 Map seqState = active[seqKey] as Map
                 Map rData = getCurrentRoomData(seqState)
                 if (rData) {
-                    try { settings?."vac${rData.vacuumIndex}"?.appDock() } catch (Exception e) {
-                        log.error "appDock failed: ${e.message}"
+                    try {
+                        def abortVac = settings?."vac${rData.vacuumIndex}"
+                        if (abortVac) vacDock(abortVac)
+                    } catch (Exception e) {
+                        log.error "Dock command failed: ${e.message}"
                     }
                 }
                 terminateSequence(seqKey.toInteger(), false)
@@ -1950,7 +2074,7 @@ void childDeviceButtonHandler(Integer buttonNumber) {
     executeInstantAnnouncement(buttonNumber, targetRoomData.roomName as String, targetRoomData.vacLabel as String)
 
     try {
-        targetVacDevice.appRoomClean(targetRoomData.nativeRoomId.toString(), chosenMopLevel)
+        vacRoomClean(targetVacDevice, targetRoomData.nativeRoomId.toString(), chosenMopLevel)
     } catch (Exception e) {
         log.error "Instant clean failed for ${targetRoomData.roomName}: ${e.message}"
     }
