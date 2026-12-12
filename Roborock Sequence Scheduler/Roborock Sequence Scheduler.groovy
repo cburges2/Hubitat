@@ -80,17 +80,17 @@ Version History:
  *      - Lazy (closure) debug logging; debug defaults to off and auto-disables after 30 min
  *      - Tile events only sent when value changed; smaller status HTML
  *      - Attribute metadata cached; duplicate block-evaluation, room-sort and setting-cleanup code consolidated
+ *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
+ *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
  *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
+ *  v. 3.2 - 11/16/26 - Fix MissingPropertyException: Hubitat events have no 'oldValue'. This aborted vacuumErrorHandler
+ *      and healthStatusHandler before the error map/light were updated. Previous error value now comes from stored state.
  *  v. 3.3 - 11/27/26 - Selectable vacuum driver (first setting): "Roborock Robot Vacuum" (Bloodtick Jones, default) or
  *      "Roborock Vacuum" (JDThomas local integration). Driver-specific calls go through helpers:
  *      rooms -> roomsList (parsed from "( Name: id )" text), cleanArea -> "cleanArea (sq ft)" (m2 converted),
  *      appRoomClean -> vacuumRooms, appDock -> vacuumControl("Dock"), app_start_collect_dust -> dockControl("Empty Bin").
  *      Added SMART as a JDThomas mop level. ("charged" is deliberately NOT a room-finished state: the vac can sit
  *      in "charging" for a long time, and the room is done when it first docks/starts charging.)
- *  v. 3.2 - 11/16/26 - Fix MissingPropertyException: Hubitat events have no 'oldValue'. This aborted vacuumErrorHandler
- *      and healthStatusHandler before the error map/light were updated. Previous error value now comes from stored state.
- *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
- *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
  **/
 
 
