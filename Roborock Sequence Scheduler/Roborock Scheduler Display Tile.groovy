@@ -2,6 +2,7 @@
  *  Roborock Scheduler Display Tile (Child Device Component)
  *
  *  v. 2.41 - 11/08/26 - Added historyList attribute + addHistoryEvent command + historySize preference
+ *  v. 3.1  - 12/12/26 - History text pinned top-left; output limited to the 1024-character attribute limit
  *  v. 3.0  - 11/15/26 - Use settings.historySize; replace() instead of regex replaceAll();
  *                       setAppFrame only sends an event when the HTML changed; history timestamps use hub time zone
  */
@@ -126,19 +127,29 @@ int getHistoryMaxSize() {
 }
 
 String renderHistoryHtml(List entries) {
+    // Styles in the text override the dashboard's centering: full width + left-aligned, and pushed to the top
+    // (height:100% / margin-bottom:auto / align-self:flex-start). No positioning, so the device page is unaffected.
+    String open = "<div style='width:100%;height:100%;box-sizing:border-box;margin-bottom:auto;align-self:flex-start;padding:4px 22px 4px 8px;text-align:left;font:12px/1.6 sans-serif'>"
+    String close = "</div>"
     if (!entries || entries.size() == 0) {
-        return "<div style='font-size:12px; font-family:sans-serif; color:#888; padding:4px;'>No history yet.</div>"
+        return open + "<span style='color:#888'>No history yet.</span>" + close
     }
+
+    // Attributes are limited to 1024 characters: show as many of the newest entries as fit
+    int budget = 1024 - open.length() - close.length()
     StringBuilder sb = new StringBuilder()
-    sb.append("<div style='font-size:12px; font-family:sans-serif; padding:2px; line-height:1.6;'>")
-    entries.eachWithIndex { e, idx ->
-        if (idx > 0) sb.append("<br>")
+    for (int idx = 0; idx < entries.size(); idx++) {
         // plain replace(): no regex compile on every call
-        String entryText = (e?.toString() ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+        String entryText = (entries[idx]?.toString() ?: '').replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+        int add = entryText.length() + (idx > 0 ? 4 : 0)
+        if (sb.length() + add > budget) {
+            log.debug "History display limited to ${idx} of ${entries.size()} entries (1024-character attribute limit)"
+            break
+        }
+        if (idx > 0) sb.append("<br>")
         sb.append(entryText)
     }
-    sb.append("</div>")
-    return sb.toString()
+    return open + sb.toString() + close
 }
 
 // ---------------------------------------------------------------------------
