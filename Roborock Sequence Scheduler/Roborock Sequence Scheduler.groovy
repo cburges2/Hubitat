@@ -91,8 +91,9 @@ Version History:
  *      appRoomClean -> vacuumRooms, appDock -> vacuumControl("Dock"), app_start_collect_dust -> dockControl("Empty Bin").
  *      Added SMART as a JDThomas mop level. ("charged" is deliberately NOT a room-finished state: the vac can sit
  *      in "charging" for a long time, and the room is done when it first docks/starts charging.)
+ *  v. 3.4 - 12/12/26 - Tile text is aligned top-left by styles in the attribute text (no absolute positioning); schedulerStatus
+ *      box is now dark with white text; tile attributes are cut at a line break if they would pass 1024 characters
  **/
-
 
 import java.text.SimpleDateFormat
 import groovy.json.JsonSlurper
@@ -119,6 +120,13 @@ import groovy.transform.Field
     "connection lost", "connection error",
     "not connected", "disconnected", "no connection"
 ]
+// Dashboard attribute tiles center their content both ways. Styles set in the attribute text override that:
+// full width + text-align:left for the horizontal, and height:100% / margin-bottom:auto / align-self:flex-start
+// for the top (covers flex row, flex column and table-cell tiles). No positioning, so the device page is unaffected.
+// Kept short because every attribute is limited to 1024 characters.
+@Field static final String TILE_WRAP_OPEN = "<div style='width:100%;height:100%;box-sizing:border-box;margin-bottom:auto;align-self:flex-start;padding:4px 22px 4px 8px;text-align:left'>"
+@Field static final String TILE_WRAP_CLOSE = "</div>"
+@Field static final int TILE_MAX_CHARS = 1024
 @Field static final Map<String, Integer> LIGHT_PRIORITY = [off: 0, green: 1, yellow: 2, red: 3, blue: 4, purple: 5]
 @Field static final long ROOM_START_GRACE_MS = 60000L
 
@@ -660,7 +668,7 @@ void buildGlobalMatrixEngine(int numVacs) {
     state.maxButtonCode = maxButton
 
     // Only talk to the tile if the key text actually changed
-    String keyText = keyString.toString()
+    String keyText = tileWrap(keyString.toString(), "roomKey")
     if (state.lastRoomKey != keyText) {
         def tile = getTile()
         if (tile) {
@@ -2102,16 +2110,36 @@ void executeInstantAnnouncement(Integer buttonNumber, String roomName, String va
     announce(spk, "${safeVacName} is cleaning the ${safeRoomName}".toString())
 }
 
+// Wraps tile text so the dashboard pins it top-left, and keeps the result within the 1024-character
+// attribute limit by cutting at the last line break that fits.
+String tileWrap(String body, String attrName = "tile") {
+    int budget = TILE_MAX_CHARS - TILE_WRAP_OPEN.length() - TILE_WRAP_CLOSE.length()
+    String b = body ?: ""
+    if (b.length() > budget) {
+        String marker = "<br>..."
+        int cut = b.lastIndexOf("<br>", budget - marker.length())
+        if (cut < 1) cut = budget - marker.length()
+        b = b.substring(0, cut) + marker
+        log.warn "RR-Scheduler: ${attrName} text exceeded the ${TILE_MAX_CHARS}-character dashboard limit and was shortened"
+    }
+    return TILE_WRAP_OPEN + b + TILE_WRAP_CLOSE
+}
+
 void updateDashboardHtml(String statusMessage) {
     def childDevice = getTile()
     if (!childDevice) return
-    if (state.lastStatusMsg == statusMessage) return
-    state.lastStatusMsg = statusMessage
 
-    // Compact markup keeps the attribute well under the 1024-char dashboard limit
-    String formattedHtml = "<div style='font:14px sans-serif;padding:5px'><b style='color:#1a77c9'>Status:</b><div style='background:#f5f5f5;border-left:3px solid #1a77c9;padding:6px;border-radius:3px;margin-top:4px'>${statusMessage}</div></div>"
+    String msg = statusMessage ?: ""
+    if (msg.length() > 300) msg = msg.substring(0, 297) + "..."
+
+    // Dark translucent box with white text, so it reads on any dashboard tile color (tiles use white text).
+    // About 330 characters plus the message, well under the 1024-character limit.
+    String formattedHtml = TILE_WRAP_OPEN + "<div style='font:14px sans-serif'><b style='color:#4da3ff'>Status:</b><div style='background:rgba(0,0,0,.55);color:#fff;border-left:3px solid #1a77c9;padding:6px;border-radius:3px;margin-top:4px'>${msg}</div></div>" + TILE_WRAP_CLOSE
+    if (state.lastStatusMsg == formattedHtml) return
+    state.lastStatusMsg = formattedHtml
+
     childDevice.sendEvent(name: "schedulerStatus", value: formattedHtml)
-    logDebug { "DASHBOARD STATUS UPDATE: ${statusMessage}" }
+    logDebug { "DASHBOARD STATUS UPDATE: ${msg} (${formattedHtml.length()} chars)" }
 }
 
 void terminateSequence(Integer seqIdx, Boolean regularCompletion = true) {
@@ -2204,7 +2232,8 @@ void compileAndPublishSequenceList() {
     boolean changed = false
     for (int i = 1; i <= 5; i++) {
         String key = i.toString()
-        String content = (vacLists[i] as List).join("")
+        String joined = (vacLists[i] as List).join("")
+        String content = joined ? tileWrap(joined, "sequenceListVac${i}") : ""
         if (content) {
             String h = content.hashCode().toString()
             if (sent[key] != h) {
