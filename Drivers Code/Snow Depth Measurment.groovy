@@ -1,5 +1,7 @@
 /**
  * Driver:     Snow Depth Measurement (virtual device)
+ * Author:     Mirco Caramori (snow logic written for the WH54 / LDS01 laser distance sensor)
+ * Repository: https://github.com/mircolino/ecowitt
  *
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
  * in compliance with the License. You may obtain a copy of the License at:
@@ -12,17 +14,22 @@
  *
  * Change Log:
  *
- * 11/2026 - Split out of the Ecowitt RF Sensor driver that was modifed from @kahn-hubitat RF Sensor edits. This virtual device 
- *           is fed from any distance (sensor to snow surface) by the setDistance command (e.g. from a Rule Machine rule triggered by 
- *           the Ecowitt sensor's airHeight attribute)and does all the snowfall measuring and statistics:
+ * V. 1.0: 11/2026 - Split out of the Ecowitt RF Sensor driver. This virtual device is fed a distance (sensor to snow surface) by
+ *           the setDistance command (e.g. from a Rule Machine rule triggered by the Ecowitt sensor's airHeight attribute)
+ *           and does all the snowfall measuring and statistics:
  *             - snowHourly: net change this hour, signed (the ONLY value that goes negative, to show melt/settling)
  *             - snowRate: in/h (mm/h) the snow is falling, over a rolling window
  *             - snowDaily / snowWeekly / snowMonthly / snowYearly: snow that FELL (gain only, never reduced)
  *             - snowLastMonth / snowLastYear and per-day / per-month tables
+ * V 1.1:  12/14/26 - X minutes without new snow sets snowRate to 0 and stops the polling
+              when no rise has been seen for X minutes, snowRate is set to 0 and the recorded rises are forgotten. The polling stops, so nothing runs while it's dry. 
+              in practice that is about 3 to 4 minutes after the last confirmed rise.
+              Restart: the next confirmed rise starts the rate and the polling again.
+              New preference: "Minutes without new snow after which snow is considered stopped" (default 3, range 1 to 30).
  */
 
 metadata {
-  definition(name: "Snow Depth Measurement", namespace: "hubitat", author: "Claude AI") {
+  definition(name: "Snow Depth Measurement", namespace: "mircolino", author: "Mirco Caramori") {
     capability "Sensor";
 
     attribute "airDistance", "number"                          // distance from the sensor to the snow surface: in (mm if metric)
@@ -52,6 +59,7 @@ metadata {
     input(name: "unitSystem", type: "enum", title: "System of measurement for the snow attributes", options: ["0": "Imperial (in, in/h)", "1": "Metric (mm, mm/h)"], defaultValue: "0", required: true)
     input(name: "depthSensorSensitivity", type: "number", title: "Sensitivity in mm. Changes below this threshold are ignored (the sensor fluctuates up to ~4 mm).", defaultValue: 5)
     input(name: "snowRateWindow", type: "number", title: "Snow rate window in minutes. The snow rate is the snow that fell in this window, scaled to one hour (shorter = reacts faster but jumpier).", defaultValue: 30, range: "5..60")
+    input(name: "snowStopMinutes", type: "number", title: "Minutes without new snow after which snow is considered stopped: the snow rate is set to 0 and the polling stops.", defaultValue: 3, range: "1..30")
     input(name: "weekStartDay", type: "enum", title: "Snow week starts on", options: ["SUN": "Sunday", "MON": "Monday"], defaultValue: "SUN")
     input(name: "debug", type: "bool", title: "Enable debug logging (turns itself off after 30 minutes)", defaultValue: false)
   }
@@ -70,8 +78,11 @@ import java.time.LocalDate
  *     sensitivity in the same direction (a rise is added as snowfall, a drop lowers the reference without changing any
  *     total). A reading that moves the other way, or comes back within the sensitivity, cancels the pending change, so
  *     sensor bounce (up/down/up) never registers. Changes smaller than the sensitivity are ignored.
- *   * snowRate = snow that fell in the last N minutes (preference, default 30) scaled to one hour, recalculated on every
- *     reading. Gain only, so never negative; returns to 0 once nothing has fallen for N minutes.
+ *   * snowRate = snow that fell in the last N minutes (preference, default 30) scaled to one hour: in/h (mm/h). Gain only, so
+ *     never negative. The sensor only reports when the distance changes, so while it is snowing (or a change is waiting for
+ *     confirmation) a once-a-minute poll (pollSnow) recalculates it, and re-applies the unchanged distance as a reading if the
+ *     feed is quiet. When no rise has been seen for 3 minutes (preference) snow has stopped: the rate is set to 0 and the
+ *     polling stops. A new rise starts them again.
  *   * Hourly job (top of the hour): starts a new hour from the latest level, snowHourly -> 0.
  *   * Daily job (23:59:55): adds today's gain to the week/month/year totals and the day table, starts a new day.
  *   * Weekly job resets the weekly total at the start of the week, monthly job rolls the month into snowLastMonth.
@@ -87,6 +98,8 @@ import java.time.LocalDate
  *   pendingMm         surface level (mm) of that first reading
  *   dayGain           today's snowfall so far (display units, gain only)
  *   gainLog           recent confirmed rises [t: epoch ms, mm: rise] used for snowRate (pruned to the rate window)
+ *   lastReadingT      epoch ms of the last distance received by setDistance (used by the poll)
+ *   lastRiseT         epoch ms of the last reading that moved up beyond the sensitivity (snow falling), used to detect "stopped"
  *   currentWeekDepth / currentMonthDepth / currentYearDepth   accumulated new snow of COMPLETED days (live value = this + dayGain)
  *   globalDays        map "1".."31" -> new snow for that day of the current month
  *   globalMonths      map "1".."12" -> new snow for that month
@@ -182,6 +195,8 @@ void setDistance(distanceIn) {
 
     sendEvent([name: "lastUpdate", value: new Date().format('MM/dd/yyyy h:mm a', location.timeZone)])
 
+    state.lastReadingT = now()
+
     snowLog("setDistance ${distance} ${settings.distanceUnit ?: 'in'} = ${mm} mm")
 
     // surface level = -(distance): only differences between levels are ever used
@@ -231,6 +246,8 @@ private void updateSnowLive(BigDecimal nowMm) {
   if (diffMm >= threshold) dir = "up"
   else if (diffMm <= -threshold) dir = "down"
 
+  if (dir == "up") state.lastRiseT = now()
+
   if (dir == null) {
     // within the sensitivity of the reference: any pending change was noise
     if (state.pendingDir != null) snowLog("back within ${threshold} mm of the reference ${ref} mm: pending ${state.pendingDir} change cancelled")
@@ -268,6 +285,9 @@ private void updateSnowLive(BigDecimal nowMm) {
   // hourly: net change of the confirmed level since the top of the hour (signed, display only)
   sendSnowIfChanged("snowHourly", mmToSnowUnits(ref - hourBase))
 
+  // a change waiting for its second reading needs the poll too, in case the sensor stays quiet
+  if (state.pendingDir != null) runIn(60, "pollSnow")
+
   sendSnowIfChanged("snowDaily", dayGain)
   sendSnowIfChanged("snowWeekly", (stateDecimal("currentWeekDepth") ?: 0.0) + dayGain)
   sendSnowIfChanged("snowMonthly", (stateDecimal("currentMonthDepth") ?: 0.0) + dayGain)
@@ -294,17 +314,29 @@ private void recordGainForRate(BigDecimal gainMm) {
   state.gainLog = entries
 }
 
+private Integer snowStopMinutes() {
+  Integer m = (settings.snowStopMinutes != null) ? settings.snowStopMinutes.toString().toBigDecimal().intValue() : 3
+  if (m < 1) m = 1
+  if (m > 30) m = 30
+  return (m)
+}
+
 private void updateSnowRate() {
   //
-  // Called every time the snow values are updated (every distance reading).
-  //   snowRate = snow that fell in the last N minutes, scaled to one hour (in/h, or mm/h if metric).
-  //   Only gains count, so it never goes negative; it falls back to 0 once nothing has fallen for N minutes.
+  // Recalculated on every distance reading AND by the once-a-minute poll (pollSnow) while it is snowing, because the sensor
+  // only reports when the distance changes.
+  //
+  //   snowRate = snow that fell in the last N minutes (the rate window), scaled to one hour: in/h (mm/h if metric).
+  //   Only gains count, so it never goes negative.
+  //
+  //   Snow stopped: when no rise has been seen for "snowStopMinutes" (default 3) the snow rate is simply set to 0, the
+  //   recorded rises are forgotten and the polling stops. A new rise starts the rate (and the polling) again.
   //
   Integer window = snowRateWindowMinutes()
-  Long cutoff = now() - (window * 60000L)
+  Long nowT = now()
+  Long cutoff = nowT - (window * 60000L)
 
   List entries = ((state.gainLog ?: []) as List).findAll { (it.t as Long) >= cutoff }
-  state.gainLog = entries
 
   BigDecimal windowMm = 0.0
   entries.each { windowMm += toDec(it.mm) }
@@ -312,10 +344,52 @@ private void updateSnowRate() {
   BigDecimal perHour = mmToSnowUnits(windowMm) * (60.0 / window)
   BigDecimal rounded = perHour.toFloat().round(2).toBigDecimal()
 
+  Long lastRise = (state.lastRiseT ?: 0) as Long
+  Long quietMs = snowStopMinutes() * 60000L
+
+  if (rounded > 0 && (nowT - lastRise) >= (quietMs - 5000L)) {
+    snowLog("rate: no new snow for ${snowStopMinutes()} min - snow has stopped, rate set to 0")
+    entries = []
+    rounded = 0.0
+  }
+
+  state.gainLog = entries
+
   snowLog("rate: ${entries.size()} rise(s) in the last ${window} min = ${windowMm} mm -> ${rounded} ${snowUnit()}/h")
 
   BigDecimal current = device.currentValue("snowRate") as BigDecimal
   if (current == null || current.compareTo(rounded) != 0) sendRate(rounded)
+
+  // keep polling every minute while it is snowing; the poll stops by itself once the rate is 0
+  if (rounded > 0) runIn(60, "pollSnow")
+}
+
+void pollSnow() {
+  //
+  // Once-a-minute poll, running while it is snowing (rate above zero) and while a change is waiting for confirmation.
+  // The sensor only reports when the distance changes, so when the snow stops nothing else would call us: the poll is what
+  // notices that nothing has changed and sets the rate to 0.
+  //   - If no reading arrived in the last minute and the last one is recent, the unchanged distance is applied again as
+  //     a reading: that confirms a pending change and recalculates everything.
+  //   - Otherwise only the rate is recalculated (it decays with time).
+  //
+  try {
+    Long last = (state.lastReadingT ?: 0) as Long
+    Long age = now() - last
+    BigDecimal latest = stateDecimal("latestDepthMm")
+
+    if (latest != null && age >= 55000L && age <= 600000L) {
+      snowLog("poll: no new reading for ${(age / 1000).toInteger()} s, distance unchanged - applying it again")
+      updateSnowLive(latest)
+    }
+    else {
+      snowLog("poll: recalculating the snow rate")
+      updateSnowRate()
+    }
+  }
+  catch (Exception e) {
+    logError("Exception in pollSnow(): ${e}")
+  }
 }
 
 // Scheduling -----------------------------------------------------------------------------------------------------------------
@@ -348,6 +422,7 @@ private void initDepthRecording(Boolean force) {
     state.remove("pendingDir")
     state.remove("pendingMm")
     state.remove("gainLog")
+    state.remove("lastRiseT")
     state.remove("dayGain")
     state.remove("hourStartDepth")
     state.remove("latestDepthMm")
@@ -490,11 +565,13 @@ void resetSnowTotals() {
   state.remove("pendingDir")
   state.remove("pendingMm")
   state.remove("gainLog")
+  state.remove("lastRiseT")
   if (stateDecimal("latestDepthMm") != null) {
     state.dayRefDepth = stateDecimal("latestDepthMm")
     state.hourStartDepth = stateDecimal("latestDepthMm")
   }
 
+  unschedule("pollSnow")
   sendRate(0.0)
   sendSnow("snowHourly", 0.0)
   sendSnow("snowDaily", 0.0)
@@ -511,7 +588,7 @@ void snowStatus() {
   // Logs everything needed to see the state of the measurement. Always logs, regardless of the debug switch.
   //
   log.warn "---- Snow Depth Measurement status ----"
-  log.info "distance unit: ${settings.distanceUnit} | system: ${unitSystemIsMetric() ? 'metric' : 'imperial'} | sensitivity: ${settings.depthSensorSensitivity} mm | rate window: ${settings.snowRateWindow} min | week starts: ${settings.weekStartDay}"
+  log.info "distance unit: ${settings.distanceUnit} | system: ${unitSystemIsMetric() ? 'metric' : 'imperial'} | sensitivity: ${settings.depthSensorSensitivity} mm | rate window: ${settings.snowRateWindow} min | stop after: ${settings.snowStopMinutes ?: 3} min | last reading: ${state.lastReadingT ? ((now() - (state.lastReadingT as Long)) / 1000).toInteger() + ' s ago' : 'never'} | week starts: ${settings.weekStartDay}"
   log.info "air distance: ${device.currentValue('airDistance')} | last distance received: ${device.currentValue('lastUpdate')}"
   log.info "latest surface level (-distance) ${state.latestDepthMm} mm | reference ${state.dayRefDepth} mm | hour start ${state.hourStartDepth} mm | pending ${state.pendingDir ?: 'none'} ${state.pendingMm ?: ''}"
   log.info "today's gain ${state.dayGain} | completed days: week ${state.currentWeekDepth}, month ${state.currentMonthDepth}, year ${state.currentYearDepth}"
@@ -543,6 +620,9 @@ void updated() {
 
     // keeps accumulated totals, (re)creates the schedules (e.g. after a change of the week start day)
     initDepthRecording(false)
+
+    // resume the poll if the snow rate was still above zero
+    if (((device.currentValue("snowRate") as BigDecimal) ?: 0.0) > 0) runIn(60, "pollSnow")
     sendEvent([name: "status", value: "OK"])
   }
   catch (Exception e) {
