@@ -80,20 +80,38 @@ Version History:
  *      - Lazy (closure) debug logging; debug defaults to off and auto-disables after 30 min
  *      - Tile events only sent when value changed; smaller status HTML
  *      - Attribute metadata cached; duplicate block-evaluation, room-sort and setting-cleanup code consolidated
- *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
- *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
  *      - Early dock/charging events within 60s of a room start are ignored (with a recheck watchdog)
- *  v. 3.2 - 11/16/26 - Fix MissingPropertyException: Hubitat events have no 'oldValue'. This aborted vacuumErrorHandler
- *      and healthStatusHandler before the error map/light were updated. Previous error value now comes from stored state.
+ *  v. 3.9 - 12/26/26 - Cancel now always reaches the tile: status reads "<sequence> canceled (was cleaning <room>)" instead of
+ *      "aborted", and the history gets "canceled" even when no room was mid-clean (waiting to start or between rooms),
+ *      using the sequence name in that case.
+ *  v. 3.8 - 12/26/26 - New per-robot dock button codes: x98 = Empty Bin, x99 = Wash Mops (refused while that robot is cleaning).
+ *      New vacKey tile attribute lists each robot's cancel (x00), x98 and x99 codes plus "0: Cancel all sequences"; roomKey now
+ *      lists room cleaning codes only. Rooms with ids of 98 or more cannot get a button code and are skipped (logged).
+ *      Requires tile driver v3.2 (adds the vacKey attribute).
+ *  v. 3.7 - 12/26/26 - Room-button (instant) cleans are tracked like a room in a sequence: the tile history gets "started" and
+ *      "completed" (or "canceled"), the vac's light is green while it cleans and off when it docks, the cleaned area counts toward
+ *      the bin/auto-empty total, and cancel buttons (0 and x00) also stop a button-started clean.
+ *  v. 3.6 - 12/26/26 - Rooms are added to a sequence one at a time with an "Add Room" button; each entry picks any room from the
+ *      full list and has its own order, mop, speaker and blocking-device settings, with its own "Remove Room" button. The same
+ *      room can now appear more than once in a sequence (e.g. vacuum, then mop). Existing sequences are converted automatically
+ *      with all their per-room settings kept.
+ *  v. 3.5 - 12/13/26 - Per-robot cancel: button 100 cancels robot 1's active/waiting sequence, 200 robot 2, etc. (docks the
+ *      robot afterward, like button 0 which still cancels everything). roomKey tile now lists each robot's name once with its
+ *      cancel code and room codes beneath it, plus "0: Cancel all sequences" (shorter than repeating the robot name per room)
+ *  v. 3.4 - 12/12/26 - Tile text is aligned top-left by styles in the attribute text (no absolute positioning); schedulerStatus
+ *      box is now dark with white text; tile attributes are cut at a line break if they would pass 1024 characters
  *  v. 3.3 - 11/27/26 - Selectable vacuum driver (first setting): "Roborock Robot Vacuum" (Bloodtick Jones, default) or
  *      "Roborock Vacuum" (JDThomas local integration). Driver-specific calls go through helpers:
  *      rooms -> roomsList (parsed from "( Name: id )" text), cleanArea -> "cleanArea (sq ft)" (m2 converted),
  *      appRoomClean -> vacuumRooms, appDock -> vacuumControl("Dock"), app_start_collect_dust -> dockControl("Empty Bin").
  *      Added SMART as a JDThomas mop level. ("charged" is deliberately NOT a room-finished state: the vac can sit
  *      in "charging" for a long time, and the room is done when it first docks/starts charging.)
- *  v. 3.4 - 12/12/26 - Tile text is aligned top-left by styles in the attribute text (no absolute positioning); schedulerStatus
- *      box is now dark with white text; tile attributes are cut at a line break if they would pass 1024 characters
+ *  v. 3.2 - 11/16/26 - Fix MissingPropertyException: Hubitat events have no 'oldValue'. This aborted vacuumErrorHandler
+ *      and healthStatusHandler before the error map/light were updated. Previous error value now comes from stored state.
+ *  v. 3.1 - 11/16/26 - Fix light staying blue after error cleared: light cache no longer trusted over the bulb's
+ *      reported switch state; a one-shot verify pass 20s after any light command resends if it didn't take
  **/
+
 
 import java.text.SimpleDateFormat
 import groovy.json.JsonSlurper
@@ -328,19 +346,128 @@ int getVacIdx(evt) {
     return (idx != null) ? (idx as int) : -1
 }
 
-List<String> getSortedRooms(int s) {
-    List rooms = normalizeToList(settings["seqRooms_${s}"])
+// ---------------------------------------------------------------------------
+// Sequence room entries ("slots")
+//
+// Each room added to a sequence is its own entry with a unique slot id, so the same room can appear more
+// than once (e.g. vacuum it, then mop it). All per-room settings are keyed by slot id:
+//   seq_<s>_slots             "s:n1,n2,n3"  slot ids in the order they were added ("s:" = none)
+//   seq_<s>_nextSlot          counter used to make new slot ids (n1, n2, ...)
+//   seq_<s>_room_<slot>       the room (button code) chosen for the entry
+//   seq_<s>_order_/mop_/speechDevice_/delay..._<slot>   the entry's settings
+// Sequences saved before this change have no slots setting: their old room codes are used as slot ids
+// (which is exactly how their per-room settings were keyed), and are converted on first use.
+// ---------------------------------------------------------------------------
+
+List<String> parseSlots(def raw) {
+    String r = raw?.toString() ?: ""
+    if (r.startsWith("s:")) r = r.substring(2)
+    return r.split(",").collect { it.trim() }.findAll { it } as List<String>
+}
+
+void saveSlots(int s, List<String> slots) {
+    app.updateSetting("seq_${s}_slots", [type: "string", value: "s:" + slots.join(",")])
+}
+
+// Slot ids of a sequence, in the order they were added
+List<String> getSeqSlots(int s) {
+    def raw = settings["seq_${s}_slots"]
+    if (raw != null) return parseSlots(raw)
+    return normalizeToList(settings["seqRooms_${s}"]).collect { it.toString() }   // pre-slot sequence
+}
+
+// Converts a pre-slot sequence to slots (once) and returns its slot list
+List<String> materializeSlots(int s) {
+    def raw = settings["seq_${s}_slots"]
+    if (raw != null) return parseSlots(raw)
+
+    List<String> legacy = normalizeToList(settings["seqRooms_${s}"]).collect { it.toString() }
+    saveSlots(s, legacy)
+    legacy.each { String code ->
+        app.updateSetting("seq_${s}_room_${code}", [type: "enum", value: code])
+    }
+    app.removeSetting("seqRooms_${s}")
+    if (legacy) logDebug { "MIGRATE: sequence ${s} converted to room entries: ${legacy}" }
+    return legacy
+}
+
+void migrateLegacySequences() {
+    int numSeqs = (settings["numSequences"] ?: 1) as int
+    for (int s = 1; s <= numSeqs; s++) {
+        if (settings["seq_${s}_slots"] == null && settings["seqRooms_${s}"] != null) materializeSlots(s)
+    }
+}
+
+// Room (button code) chosen for a slot, or null if none chosen yet
+String getSlotRoom(int s, String slot) {
+    String code = firstOrNull(settings["seq_${s}_room_${slot}"])?.toString()?.trim()
+    if (code) return code
+    return (slot ==~ /\d+/) ? slot : null   // pre-slot entry: the slot id is the room code
+}
+
+// Entries that have a room chosen, in clean order: [[slot:, code:, order:, origIdx:], ...]
+List<Map> getSequenceSteps(int s) {
     List<Map> objs = []
-    rooms.eachWithIndex { code, idx ->
+    getSeqSlots(s).eachWithIndex { String slot, int idx ->
+        String code = getSlotRoom(s, slot)
+        if (!code) return
         int orderNum = idx + 1
-        def orderVal = settings["seq_${s}_order_${code}"]
+        def orderVal = settings["seq_${s}_order_${slot}"]
         if (orderVal != null) {
             try { orderNum = orderVal.toString().toInteger() } catch (Exception e) { }
         }
-        objs << [code: code.toString(), order: orderNum, origIdx: idx]
+        objs << [slot: slot, code: code, order: orderNum, origIdx: idx]
     }
     objs.sort { a, b -> (a.order == b.order) ? (a.origIdx <=> b.origIdx) : (a.order <=> b.order) }
-    return objs.collect { it.code as String }
+    return objs
+}
+
+// Slot id of the given (1-based) step of a running sequence
+String stepSlot(Map seqState, int step) {
+    List slots = ((seqState.slots ?: seqState.rooms) ?: []) as List
+    return slots[step - 1].toString()
+}
+
+// Rewrites the Clean Order of the given slots as 1..n (keeps their current relative order)
+void renumberSlotOrder(int s, List<String> slots) {
+    List<Map> objs = []
+    slots.eachWithIndex { String slot, int idx ->
+        int o = idx + 1
+        def ov = settings["seq_${s}_order_${slot}"]
+        if (ov != null) {
+            try { o = ov.toString().toInteger() } catch (Exception e) { }
+        }
+        objs << [slot: slot, order: o, origIdx: idx]
+    }
+    objs.sort { a, b -> (a.order == b.order) ? (a.origIdx <=> b.origIdx) : (a.order <=> b.order) }
+    objs.eachWithIndex { Map m, int rank ->
+        app.updateSetting("seq_${s}_order_${m.slot}", [type: "enum", value: (rank + 1).toString()])
+    }
+}
+
+void addSequenceRoom(int s) {
+    List<String> slots = new ArrayList<String>(materializeSlots(s))
+    int next = (settings["seq_${s}_nextSlot"] ?: 1) as int
+    String slot = "n${next}"
+    app.updateSetting("seq_${s}_nextSlot", [type: "number", value: next + 1])
+    slots << slot
+    saveSlots(s, slots)
+    // New entries go last
+    app.updateSetting("seq_${s}_order_${slot}", [type: "enum", value: slots.size().toString()])
+}
+
+void removeSequenceRoom(int s, String slot) {
+    List<String> slots = new ArrayList<String>(materializeSlots(s))
+    if (!slots.remove(slot)) return
+    saveSlots(s, slots)
+
+    // Remove everything stored for this entry: seq_<s>_<field>[_<n>]_<slot>
+    String prefix = "seq_${s}_"
+    String suffix = "_${slot}"
+    settings.keySet().toList().findAll { String k -> k.startsWith(prefix) && k.endsWith(suffix) }.each { String k ->
+        app.removeSetting(k)
+    }
+    renumberSlotOrder(s, slots)
 }
 
 String roomDelaySettingName(int s, String roomCode, String field, int i) {
@@ -487,9 +614,27 @@ void vacDock(vac) {
 
 void vacEmptyBin(vac) {
     if (isJDThomas()) {
-        vac.dockControl("Empty Bin")
+        try {
+            vac.dockControl("Empty Bin")
+        } catch (Exception e) {
+            log.warn "RR-Scheduler: dockControl('Empty Bin') failed on ${vac.displayName} (${e.message}); trying execute"
+            vac.execute("app_start_collect_dust")
+        }
     } else {
         vac.execute("app_start_collect_dust")
+    }
+}
+
+void vacWashMops(vac) {
+    if (isJDThomas()) {
+        try {
+            vac.dockControl("Wash Mop")
+        } catch (Exception e) {
+            log.warn "RR-Scheduler: dockControl('Wash Mop') failed on ${vac.displayName} (${e.message}); trying execute"
+            vac.execute("app_start_wash")
+        }
+    } else {
+        vac.execute("app_start_wash")
     }
 }
 
@@ -515,6 +660,9 @@ def mainPage() {
 
     // Cheap: only rebuilds when the vac selection changed
     ensureRoomMatrix(numVacs)
+
+    // Sequences saved before room entries existed are converted the first time the page opens
+    migrateLegacySequences()
 
     dynamicPage(
         name: "mainPage",
@@ -609,7 +757,8 @@ void buildGlobalMatrixEngine(int numVacs) {
     Map authErrs = (state.authErrored ?: [:]) as Map
     Map oldMatrix = getRoomMatrix()
     Map tempMatrix = [:]
-    StringBuilder keyString = new StringBuilder()
+    StringBuilder keyString = new StringBuilder()      // roomKey: room cleaning codes only
+    StringBuilder vacKeyString = new StringBuilder()   // vacKey: cancel and dock function codes
     int maxButton = 0
 
     for (int i = 1; i <= numVacs; i++) {
@@ -617,6 +766,8 @@ void buildGlobalMatrixEngine(int numVacs) {
         if (!vac) continue
 
         String vacLabel = vac.getLabel() ?: "Vac ${i}"
+        vacKeyString.append("<b>${vacLabel}</b><br>${i * 100}: Cancel sequence<br>${i * 100 + 98}: Empty bin<br>${i * 100 + 99}: Wash mops<br><br>")
+        StringBuilder vacKey = new StringBuilder()
         boolean authError = (authErrs["${i}"] == true)
 
         if (authError) {
@@ -626,11 +777,12 @@ void buildGlobalMatrixEngine(int numVacs) {
                     tempMatrix[key] = data
                     int bc = (data.buttonCode ?: 0) as int
                     if (bc > maxButton) maxButton = bc
-                    keyString.append("${bc}: ${data.roomName} (${data.vacLabel})<br>")
+                    vacKey.append("${bc}: ${data.roomName}<br>")
                     preserved++
                 }
             }
             logDebug { "buildGlobalMatrixEngine: preserved ${preserved} rooms for auth-errored vac ${i}" }
+            appendVacKey(keyString, i, vacLabel, vacKey)
             continue
         }
 
@@ -650,6 +802,11 @@ void buildGlobalMatrixEngine(int numVacs) {
         numKeyMap.each { nativeKey, roomName ->
             int nativeKeyInt
             try { nativeKeyInt = nativeKey.toString().toInteger() } catch (Exception e) { return }
+            if (nativeKeyInt >= 98) {
+                // x98/x99 are the Empty Bin / Wash Mops codes, and 100+ would run into the next vac's codes
+                log.warn "RR-Scheduler: room '${roomName}' on vac${i} has id ${nativeKeyInt}; ids of 98 or more cannot get a button code and are skipped."
+                return
+            }
             int buttonCode = (i * 100) + nativeKeyInt
             if (buttonCode > maxButton) { maxButton = buttonCode }
 
@@ -660,23 +817,36 @@ void buildGlobalMatrixEngine(int numVacs) {
                 nativeRoomId  : nativeKey.toString(),
                 vacLabel      : vacLabel
             ]
-            keyString.append("${buttonCode}: ${roomName} (${vacLabel})<br>")
+            vacKey.append("${buttonCode}: ${roomName}<br>")
         }
+        appendVacKey(keyString, i, vacLabel, vacKey)
     }
+    if (vacKeyString.length() > 0) vacKeyString.append("0: Cancel all sequences<br>")
 
     state.globalRoomMatrix = tempMatrix
     state.maxButtonCode = maxButton
 
     // Only talk to the tile if the key text actually changed
     String keyText = tileWrap(keyString.toString(), "roomKey")
-    if (state.lastRoomKey != keyText) {
-        def tile = getTile()
-        if (tile) {
+    String vacKeyText = tileWrap(vacKeyString.toString(), "vacKey")
+    // Buttons must reach the last vac's x99 code
+    int numButtons = Math.max(maxButton + 10, numVacs * 100 + 100)
+    def tile = getTile()
+    if (tile) {
+        boolean sendButtons = false
+        if (state.lastRoomKey != keyText) {
             tile.sendEvent(name: "roomKey", value: keyText)
-            if (maxButton > 0) {
-                tile.sendEvent(name: "numberOfButtons", value: maxButton + 10)
-            }
             state.lastRoomKey = keyText
+            sendButtons = true
+        }
+        if (state.lastVacKey != vacKeyText) {
+            tile.sendEvent(name: "vacKey", value: vacKeyText)
+            state.lastVacKey = vacKeyText
+            sendButtons = true
+        }
+        if (sendButtons || state.lastNumButtons != numButtons) {
+            tile.sendEvent(name: "numberOfButtons", value: numButtons)
+            state.lastNumButtons = numButtons
         }
     }
 }
@@ -755,28 +925,35 @@ void buildSequenceConfigSection() {
                     input (name: "seqDays_${s}", type: "enum", title: "Days of Week", options: ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"], multiple: true, width: 12)
                 }
                 
-                input (name: "seqRooms_${s}", type: "enum", title: "Select Rooms for Sequence", options: roomOptions, multiple: true, submitOnChange: true, width: 12)
-
-                List selectedRooms = normalizeToList(settings["seqRooms_${s}"])
-                int numSelected = selectedRooms.size()
+                // Room entries: one section per entry, so the same room can be added more than once
+                List<String> slots = getSeqSlots(s)
                 Map orderOptions = [:]
-                for (int i = 1; i <= numSelected; i++) {
+                for (int i = 1; i <= slots.size(); i++) {
                     orderOptions[i.toString()] = i.toString()
                 }
 
-                selectedRooms.eachWithIndex { roomCode, idx ->
-                    Map roomMeta = matrix[roomCode.toString()] as Map
+                slots.eachWithIndex { String slot, int idx ->
+                    String roomCode = getSlotRoom(s, slot)
+                    Map roomMeta = roomCode ? (matrix[roomCode] as Map) : null
+                    String roomTitle = roomMeta ? "${roomMeta.roomName} (${roomMeta.vacLabel})" : (roomCode ? "Unknown room ${roomCode}" : "Choose a room")
+
+                    paragraph "<div style='border-top: 1px dotted #aaa; margin-top: 15px; padding-top: 10px;'><b style='font-size:16px; color:#333;'>Room ${idx + 1}: ${roomTitle}</b></div>"
+                    Map roomInput = [name: "seq_${s}_room_${slot}", type: "enum", title: "Room", options: roomOptions, width: 8, submitOnChange: true]
+                    if (roomMeta) roomInput.defaultValue = roomCode
+                    input(roomInput)
+                    input (name: "removeRoom_${s}_${slot}", type: "button", title: "Remove Room", width: 4, submitOnChange: true)
+
                     if (roomMeta) {
-                        paragraph "<div style='border-top: 1px dotted #aaa; margin-top: 15px; padding-top: 10px;'><b style='font-size:16px; color:#333;'>Room: ${roomMeta.roomName} (${roomMeta.vacLabel})</b></div>"
+                        input(name: "seq_${s}_order_${slot}", type: "enum", title: "Clean Order", options: orderOptions, defaultValue: "${idx + 1}", width: 2)
+                        input (name: "seq_${s}_mop_${slot}", type: "enum", title: "Mop Level", options: getMopLevels(), defaultValue: "DEFAULT", width: 3)
+                        input (name: "seq_${s}_speechDevice_${slot}", type: "capability.speechSynthesis", title: "Speaker (empty = silent)", width: 7)
 
-                        input(name: "seq_${s}_order_${roomCode}", type: "enum", title: "Clean Order", options: orderOptions, defaultValue: "${idx + 1}", width: 2)
-                        input (name: "seq_${s}_mop_${roomCode}", type: "enum", title: "Mop Level", options: getMopLevels(), defaultValue: "DEFAULT", width: 3)
-                        input (name: "seq_${s}_speechDevice_${roomCode}", type: "capability.speechSynthesis", title: "Speaker (empty = silent)", width: 7)
-
-                        buildRoomDelayInputs(s, roomCode.toString(), roomMeta)
+                        buildRoomDelayInputs(s, slot, roomMeta)
                     }
                 }
-                
+
+                input (name: "addRoom_${s}", type: "button", title: "Add Room", width: 3, submitOnChange: true)
+
                 paragraph "<div style='margin-top: 15px;'></div>"
                 input (name: "seqDelayAfter_${s}", type: "number", title: "Delay Buffer (mins) after sequence finishes", defaultValue: 2, required: true, width: 12)
 
@@ -928,7 +1105,18 @@ void removeSequenceSettings(int s) {
 
 def appButtonHandler(String buttonName) {
     logDebug { "APP BUTTON PUSHED: ${buttonName}" }
-    
+
+    if (buttonName.startsWith("addRoom_")) {
+        addSequenceRoom(buttonName.split("_")[1].toInteger())
+        return
+    }
+
+    if (buttonName.startsWith("removeRoom_")) {
+        def parts = buttonName.split("_")
+        removeSequenceRoom(parts[1].toInteger(), parts[2])
+        return
+    }
+
     if (buttonName.startsWith("addRoomDelay_")) {
         def parts = buttonName.split("_")
         int s = parts[1].toInteger()
@@ -999,8 +1187,10 @@ def initialize() {
     logDebug { "Initializing app..." }
     unschedule()
     unsubscribe()
+    migrateLegacySequences()
 
     state.activeSequences = [:]
+    state.instantCleans = [:]
     state.attrMetaCache = [:]
     state.lastLight = [:]
     state.lastStatusMsg = null
@@ -1053,12 +1243,13 @@ def initialize() {
             }
         }
 
-        normalizeToList(settings["seqRooms_${s}"]).each { code ->
+        getSequenceSteps(s).each { Map step ->
+            String code = step.slot
             if (!(settings["seq_${s}_delayEnable_${code}"] as Boolean)) return
             int count = (settings["seq_${s}_delayCount_${code}"] ?: 1) as int
             for (int i = 1; i <= count; i++) {
-                def dev = firstOrNull(settings[roomDelaySettingName(s, code.toString(), "delayDevice", i)])
-                String attr = settings[roomDelaySettingName(s, code.toString(), "delayAttr", i)]?.toString()
+                def dev = firstOrNull(settings[roomDelaySettingName(s, code, "delayDevice", i)])
+                String attr = settings[roomDelaySettingName(s, code, "delayAttr", i)]?.toString()
                 if (dev && attr) {
                     if (!subsByAttr[attr]) subsByAttr[attr] = [:]
                     subsByAttr[attr][dev.id.toString()] = dev
@@ -1094,6 +1285,8 @@ void manageChildDevice() {
 
     // Tile is being created or deleted: forget what we last sent to it
     state.lastRoomKey = null
+    state.lastVacKey = null
+    state.lastNumButtons = null
     state.lastStatusMsg = null
     state.sentVacLists = [:]
     state.sentBinPercents = [:]
@@ -1229,8 +1422,8 @@ void updateVisualLights(boolean verifyPass = false) {
     getActiveSequences().each { seqKey, seqState ->
         if (!seqState) return
         if (seqState.waitingForStart) {
-            normalizeToList(settings["seqRooms_${seqKey}"]).each { rc ->
-                def rd = matrix[rc.toString()]
+            getSequenceSteps(seqKey.toString().toInteger()).each { Map step ->
+                def rd = matrix[step.code.toString()]
                 if (rd) waitingVacs.add(rd.vacuumIndex as Integer)
             }
         } else if (seqState.running) {
@@ -1244,6 +1437,9 @@ void updateVisualLights(boolean verifyPass = false) {
             }
         }
     }
+
+    // A room started from a dashboard button counts as running too
+    getInstantCleans().keySet().each { k -> runningVacs.add(k.toString().toInteger()) }
 
     // Decide each vac's color, merge by priority when vacs share a light
     Map desired = [:]
@@ -1480,8 +1676,10 @@ void launchSequence(int seqIndex) {
     Map existing = getActiveSequences()[seqKey] as Map
     if (existing?.running) return
 
-    List<String> sortedRooms = getSortedRooms(seqIndex)
-    if (!sortedRooms) return
+    List<Map> steps = getSequenceSteps(seqIndex)
+    if (!steps) return
+    List<String> sortedRooms = steps.collect { it.code as String }   // room codes, in clean order
+    List<String> sortedSlots = steps.collect { it.slot as String }   // matching entry ids (per-room settings are keyed by these)
 
     String runId = now().toString()
     putActiveSequence(seqKey, [
@@ -1489,6 +1687,7 @@ void launchSequence(int seqIndex) {
         waitingForStart: false,
         step: 1,
         rooms: sortedRooms,
+        slots: sortedSlots,
         intermissionDelayActive: false,
         pausedForDelay: false,
         roomBlockedSince: null,
@@ -1563,11 +1762,12 @@ void executeSequenceEngine(Map data) {
 
     Map matrix = getRoomMatrix()
     String currentRoomCode = rooms[targetStep - 1].toString()
+    String currentSlot = stepSlot(seqState, targetStep)   // this entry's settings (mop, speaker, blocking devices) are keyed by it
     Map roomData = matrix[currentRoomCode] as Map
     String roomLabel = roomData?.roomName ?: currentRoomCode
     String vacLabel = roomData?.vacLabel ?: "Vacuum"
 
-    String blockingDevice = getRoomDelayBlockingDevice(seqIdx, currentRoomCode)
+    String blockingDevice = getRoomDelayBlockingDevice(seqIdx, currentSlot)
     if (blockingDevice != null) {
         int maxMin = (settings.maxRoomBlockWaitMinutes ?: 30) as int
         long maxMs = (maxMin as long) * 60000L
@@ -1620,10 +1820,12 @@ void executeSequenceEngine(Map data) {
     logDebug { "EXECENGINE: Seq ${seqIdx} Step ${targetStep} CLEAR. Starting ${roomLabel} on ${vacLabel}." }
     updateDashboardHtml("${getSeqName(seqIdx)} Active: Cleaning ${roomLabel}")
     updateVisualLights()
-    executeStepAnnouncement(seqIdx, currentRoomCode, roomData.roomName as String, roomData.vacLabel as String)
+    executeStepAnnouncement(seqIdx, currentSlot, roomData.roomName as String, roomData.vacLabel as String)
 
-    String mopConfig = settings["seq_${seqIdx}_mop_${currentRoomCode}"] ?: "DEFAULT"
+    String mopConfig = settings["seq_${seqIdx}_mop_${currentSlot}"] ?: "DEFAULT"
     try {
+        // The sequence takes over this vac: drop any button-started clean still being tracked for it
+        if (getInstantCleans().containsKey(roomData.vacuumIndex.toString())) finishInstantClean(roomData.vacuumIndex as int, "canceled")
         vacRoomClean(targetVacDevice, roomData.nativeRoomId.toString(), mopConfig)
         addChildHistory(roomData.roomName as String, "started")
         seqState.startedRoomCode = currentRoomCode
@@ -1636,6 +1838,131 @@ void executeSequenceEngine(Map data) {
 }
 
 // A room is done: update bin counters, history, then wait the buffer and start the next room
+// Adds the area just cleaned to the vac's bin counter and triggers auto-empty at the limit.
+// Used when a room finishes, whether it came from a sequence or from a room button.
+void accumulateCleanArea(int vIdx, vac) {
+    boolean autoEmpty = settings["vac${vIdx}AutoEmpty"] ?: false
+    if (!autoEmpty || !vac) return
+
+    BigDecimal area = getCleanAreaSqFt(vac)
+    if (area == null) return
+
+    BigDecimal currentTotal = (state."vac${vIdx}TotalSqFt" ?: 0) as BigDecimal
+    currentTotal += area
+
+    BigDecimal limit = (settings["vac${vIdx}BinSqrFeet"] ?: 50) as BigDecimal
+
+    if (currentTotal >= limit) {
+        logDebug { "VAC-STATE: Auto-empty threshold reached (${currentTotal} >= ${limit}). Triggering dust collection." }
+        try { vacEmptyBin(vac) } catch (Exception e) { log.error "Empty bin command failed on ${vac.displayName}: ${e.message}" }
+        currentTotal = 0
+    }
+    state."vac${vIdx}TotalSqFt" = currentTotal
+    logDebug { "VAC-STATE: Area total is now ${currentTotal} / ${limit}" }
+    updateBinPercentages()
+}
+
+// ---------------------------------------------------------------------------
+// Instant clean (room button) tracking: handled like a one-room sequence.
+// The room is reported to the tile as started/completed/canceled, the vac's light is green
+// while it cleans, and the room counts toward the bin area when it finishes.
+// state.instantCleans: "<vacIdx>" -> [roomCode, roomName, startedAt, runId, recheck]
+// ---------------------------------------------------------------------------
+
+Map getInstantCleans() {
+    return (state.instantCleans ?: [:]) as Map
+}
+
+void startInstantClean(int vacIdx, String roomCode, Map roomData) {
+    Map m = new HashMap(getInstantCleans())
+    Map prev = m[vacIdx.toString()] as Map
+    if (prev) {
+        // A new room was started before the last one finished
+        addChildHistory(prev.roomName as String, "canceled")
+    }
+    String runId = now().toString()
+    m[vacIdx.toString()] = [roomCode: roomCode, roomName: roomData.roomName, startedAt: now(), runId: runId, recheck: false]
+    state.instantCleans = m
+
+    addChildHistory(roomData.roomName as String, "started")
+    updateVisualLights()
+    // Safety net: if no dock event ever arrives, don't leave the light green forever
+    runIn(6 * 3600, "instantCleanWatchdog", [data: [vacIdx: vacIdx, runId: runId], overwrite: false])
+}
+
+// result is "completed" or "canceled"
+void finishInstantClean(int vacIdx, String result) {
+    Map m = new HashMap(getInstantCleans())
+    Map ic = m.remove(vacIdx.toString()) as Map
+    if (ic == null) return
+    state.instantCleans = m
+
+    logDebug { "INSTANT: vac${vacIdx} ${ic.roomName} ${result}" }
+    addChildHistory(ic.roomName as String, result)
+    updateDashboardHtml("Instant Clean: ${ic.roomName} ${result}")
+    updateVisualLights()
+}
+
+// The vac reported a dock state: the room is done, unless it is just the vac still leaving the dock
+void instantCleanDocked(int vacIdx, vac) {
+    Map ic = getInstantCleans()[vacIdx.toString()] as Map
+    if (!ic) return
+
+    long since = now() - ((ic.startedAt ?: 0) as long)
+    if (since < ROOM_START_GRACE_MS) {
+        logDebug { "INSTANT: vac${vacIdx} ignoring early dock state (${(since / 1000) as int}s after start)." }
+        if (!ic.recheck) {
+            Map m = new HashMap(getInstantCleans())
+            Map n = new HashMap(ic)
+            n.recheck = true
+            m[vacIdx.toString()] = n
+            state.instantCleans = m
+            int secs = (((ROOM_START_GRACE_MS - since) / 1000) as int) + 5
+            runIn(secs, "instantDockRecheck", [data: [vacIdx: vacIdx, runId: ic.runId], overwrite: false])
+        }
+        return
+    }
+    completeInstantClean(vacIdx, vac)
+}
+
+void completeInstantClean(int vacIdx, vac) {
+    accumulateCleanArea(vacIdx, vac)
+    finishInstantClean(vacIdx, "completed")
+}
+
+// If the vac is still docked once the start grace period is over, the room never really ran
+void instantDockRecheck(Map data) {
+    int vacIdx = (data?.vacIdx ?: 0) as int
+    Map ic = getInstantCleans()[vacIdx.toString()] as Map
+    if (!ic || ic.runId?.toString() != data.runId?.toString()) return
+    def vac = settings["vac${vacIdx}"]
+    String cur = vac?.currentValue("state")?.toString()?.trim()?.toLowerCase()
+    if (cur && DOCK_STATES.contains(cur)) {
+        logDebug { "INSTANT: vac${vacIdx} still '${cur}' after start grace period; treating room as finished." }
+        completeInstantClean(vacIdx, vac)
+    }
+}
+
+void instantCleanWatchdog(Map data) {
+    int vacIdx = (data?.vacIdx ?: 0) as int
+    Map ic = getInstantCleans()[vacIdx.toString()] as Map
+    if (!ic || ic.runId?.toString() != data.runId?.toString()) return
+    log.warn "Instant clean of ${ic.roomName} on vac${vacIdx} had no finish event after 6 hours; clearing it."
+    finishInstantClean(vacIdx, "canceled")
+}
+
+// Stop a button-started clean: send the vac home, then mark it canceled
+void abortInstantClean(int vacIdx) {
+    if (!getInstantCleans().containsKey(vacIdx.toString())) return
+    try {
+        def vac = settings?."vac${vacIdx}"
+        if (vac) vacDock(vac)
+    } catch (Exception e) {
+        log.error "Dock command failed: ${e.message}"
+    }
+    finishInstantClean(vacIdx, "canceled")
+}
+
 void roomFinished(int seqIdx, Map seqState, Map roomData, vac) {
     String seqKey = seqIdx.toString()
     int vIdx = roomData.vacuumIndex as int
@@ -1643,27 +1970,7 @@ void roomFinished(int seqIdx, Map seqState, Map roomData, vac) {
 
     logDebug { "VAC-STATE: ${vac?.displayName} finished cleaning ${roomData.roomName}." }
 
-    boolean autoEmpty = settings["vac${vIdx}AutoEmpty"] ?: false
-    if (autoEmpty && vac) {
-        BigDecimal areaSqFt = getCleanAreaSqFt(vac)
-        if (areaSqFt != null) {
-            BigDecimal area = areaSqFt
-
-            BigDecimal currentTotal = (state."vac${vIdx}TotalSqFt" ?: 0) as BigDecimal
-            currentTotal += area
-            
-            BigDecimal limit = (settings["vac${vIdx}BinSqrFeet"] ?: 50) as BigDecimal
-            
-            if (currentTotal >= limit) {
-                logDebug { "VAC-STATE: Auto-empty threshold reached (${currentTotal} >= ${limit}). Triggering dust collection." }
-                try { vacEmptyBin(vac) } catch (Exception e) { log.error "Empty bin command failed on ${vac.displayName}: ${e.message}" }
-                currentTotal = 0
-            }
-            state."vac${vIdx}TotalSqFt" = currentTotal
-            logDebug { "VAC-STATE: Area total is now ${currentTotal} / ${limit}" }
-            updateBinPercentages()
-        }
-    }
+    accumulateCleanArea(vIdx, vac)
 
     if (seqState.startedRoomCode) {
         addChildHistory(roomData.roomName as String, "completed")
@@ -1720,6 +2027,9 @@ void vacuumStateHandler(evt) {
     // Docked: refresh only this vac's errors and the light
     refreshVacuumErrors(vacIdx)
     updateVisualLights()
+
+    // A room started from a dashboard button is finished when its vac docks
+    instantCleanDocked(vacIdx, vac)
 
     Map active = getActiveSequences()
     if (!active) return
@@ -1819,7 +2129,7 @@ void delayDeviceChangeHandler(evt) {
             List roomsList = seqState.rooms as List
             if (currentStep > 0 && currentStep <= roomsList.size()) {
                 String currentRoomCode = roomsList[currentStep - 1].toString()
-                if (getRoomDelayBlockingDevice(seqIdx, currentRoomCode) == null) {
+                if (getRoomDelayBlockingDevice(seqIdx, stepSlot(seqState, currentStep)) == null) {
                     logDebug { "DELAY-EVT: Seq ${seqIdx} room ${currentRoomCode} block CLEARED. Resuming." }
                     executeSequenceEngine([seqIdx: seqIdx, targetStep: currentStep, runId: seqState.runId?.toString()])
                 }
@@ -2030,31 +2340,146 @@ String checkBlock(String devName, String eqName, String attrName, String enumNam
     return match ? dev.displayName.toString() : null
 }
 
+// roomKey tile text for one vac: its name, then its room codes (x01...). Other codes are in vacKey.
+void appendVacKey(StringBuilder keyString, int vacIdx, String vacLabel, StringBuilder rooms) {
+    if (rooms.length() == 0) return
+    keyString.append("<b>${vacLabel}</b><br>").append(rooms).append("<br>")
+}
+
+// Abort one sequence: dock the vac working on its current room (if any), then end the sequence.
+void abortSequence(String seqKey) {
+    Map seqState = getActiveSequences()[seqKey] as Map
+    Map rData = getCurrentRoomData(seqState)
+    if (rData) {
+        try {
+            def abortVac = settings?."vac${rData.vacuumIndex}"
+            if (abortVac) vacDock(abortVac)
+        } catch (Exception e) {
+            log.error "Dock command failed: ${e.message}"
+        }
+    }
+    terminateSequence(seqKey.toInteger(), false)
+}
+
+// Keys of active sequences using the given vac: running with its current room on that vac,
+// or still waiting to start with any room on that vac.
+List<String> getSequenceKeysForVac(int vacIdx) {
+    Map matrix = getRoomMatrix()
+    List<String> keys = []
+    getActiveSequences().each { seqKey, st ->
+        if (!st) return
+        if (st.waitingForStart) {
+            boolean usesVac = getSequenceSteps(seqKey.toString().toInteger()).any { Map step ->
+                (matrix[step.code.toString()]?.vacuumIndex as Integer) == vacIdx
+            }
+            if (usesVac) keys << seqKey.toString()
+        } else if (st.running) {
+            Map rd = getCurrentRoomData(st as Map)
+            if (rd && (rd.vacuumIndex as int) == vacIdx) keys << seqKey.toString()
+        }
+    }
+    return keys
+}
+
+void cancelVacSequences(int vacIdx) {
+    int numVacs = (settings["numVacs"] ?: 0) as int
+    if (vacIdx < 1 || vacIdx > numVacs) {
+        log.warn "Cancel button ${vacIdx * 100} ignored: there is no vacuum ${vacIdx}."
+        return
+    }
+    String vacName = settings["vac${vacIdx}"]?.displayName ?: "Vac ${vacIdx}"
+    List<String> keys = getSequenceKeysForVac(vacIdx)
+    boolean hasInstant = getInstantCleans().containsKey(vacIdx.toString())
+    if (!keys && !hasInstant) {
+        logDebug { "CANCEL: ${vacName} has no active sequence to cancel." }
+        return
+    }
+    if (keys) {
+        log.warn "Cancel requested for ${vacName}: aborting sequence(s) ${keys}."
+        keys.each { String k -> abortSequence(k) }
+    }
+    if (hasInstant) {
+        log.warn "Cancel requested for ${vacName}: cancelling its room-button clean."
+        abortInstantClean(vacIdx)
+    }
+}
+
+// Dock functions from the x98 / x99 button codes. Refused while the vac is out cleaning.
+void runDockFunction(int vacIdx, String action) {
+    int numVacs = (settings["numVacs"] ?: 0) as int
+    String what = (action == "empty") ? "Empty Bin" : "Wash Mops"
+    def vac = (vacIdx >= 1 && vacIdx <= numVacs) ? settings["vac${vacIdx}"] : null
+    if (!vac) {
+        log.warn "${what} button ignored: there is no vacuum ${vacIdx}."
+        return
+    }
+
+    // Busy = cleaning a room from a sequence (not waiting, delayed or between rooms) or from a room button
+    boolean busy = getInstantCleans().containsKey(vacIdx.toString())
+    getActiveSequences().each { seqKey, st ->
+        if (st?.running && !st.intermissionDelayActive && !st.pausedForDelay) {
+            Map rd = getCurrentRoomData(st as Map)
+            if (rd && (rd.vacuumIndex as int) == vacIdx) busy = true
+        }
+    }
+    if (busy) {
+        log.warn "${what} blocked: ${vac.displayName} is currently cleaning."
+        return
+    }
+
+    try {
+        if (action == "empty") {
+            vacEmptyBin(vac)
+            // Bin is being emptied: restart the area count (the driver's 'emptying' state does this too)
+            if (settings["vac${vacIdx}AutoEmpty"] ?: false) {
+                state."vac${vacIdx}TotalSqFt" = 0
+                updateBinPercentages()
+            }
+        } else {
+            vacWashMops(vac)
+        }
+        logDebug { "DOCK FUNCTION: ${what} sent to ${vac.displayName}" }
+        updateDashboardHtml("${what}: ${vac.displayName}")
+    } catch (Exception e) {
+        log.error "${what} failed on ${vac.displayName}: ${e.message}"
+    }
+}
+
 void childDeviceButtonHandler(Integer buttonNumber) {
     logDebug { "BUTTON PUSHED: ${buttonNumber}" }
     Map active = getActiveSequences()
 
+    // 0 = cancel every active sequence (and any room started from a button)
     if (buttonNumber == 0) {
         if (active.size() > 0) {
             log.warn "Emergency Abort triggered for all active sequences."
             for (String seqKey in active.keySet().toList()) {
-                Map seqState = active[seqKey] as Map
-                Map rData = getCurrentRoomData(seqState)
-                if (rData) {
-                    try {
-                        def abortVac = settings?."vac${rData.vacuumIndex}"
-                        if (abortVac) vacDock(abortVac)
-                    } catch (Exception e) {
-                        log.error "Dock command failed: ${e.message}"
-                    }
-                }
-                terminateSequence(seqKey.toInteger(), false)
+                abortSequence(seqKey)
             }
+        }
+        List<String> instantVacs = getInstantCleans().keySet().toList()
+        if (instantVacs) {
+            log.warn "Emergency Abort: cancelling room-button cleans on vac(s) ${instantVacs}."
+            instantVacs.each { String k -> abortInstantClean(k.toInteger()) }
         }
         return
     }
 
     if (buttonNumber < 100) return
+
+    // x98 = empty bin, x99 = wash mops for robot x (room codes are x01..x97, so these are never rooms)
+    int codeInRange = buttonNumber % 100
+    if (codeInRange == 98 || codeInRange == 99) {
+        runDockFunction(buttonNumber.intdiv(100) as int, codeInRange == 98 ? "empty" : "wash")
+        return
+    }
+
+    // 100, 200, 300... = cancel the active sequence of robot 1, 2, 3...
+    // (a code ending in 00 is never a room)
+    if (buttonNumber % 100 == 0) {
+        cancelVacSequences(buttonNumber.intdiv(100) as int)
+        return
+    }
 
     Map targetRoomData = getRoomMatrix()[buttonNumber.toString()] as Map
     if (!targetRoomData) return
@@ -2083,6 +2508,8 @@ void childDeviceButtonHandler(Integer buttonNumber) {
 
     try {
         vacRoomClean(targetVacDevice, targetRoomData.nativeRoomId.toString(), chosenMopLevel)
+        // Track it like a room in a sequence: history "started", green light, finished when the vac docks
+        startInstantClean(targetRoomData.vacuumIndex as int, buttonNumber.toString(), targetRoomData)
     } catch (Exception e) {
         log.error "Instant clean failed for ${targetRoomData.roomName}: ${e.message}"
     }
@@ -2147,18 +2574,31 @@ void terminateSequence(Integer seqIdx, Boolean regularCompletion = true) {
     String seqKey = seqIdx.toString()
     Map seqState = getActiveSequences()[seqKey] as Map
 
-    if (seqState?.startedRoomCode) {
-        String rCode = seqState.startedRoomCode.toString()
-        Map rData = getRoomMatrix()[rCode] as Map
-        addChildHistory((rData?.roomName ?: rCode) as String, "canceled")
+    String canceledRoom = null
+    if (!regularCompletion) {
+        if (seqState?.startedRoomCode) {
+            // A room was mid-clean: it is the one reported as canceled
+            String rCode = seqState.startedRoomCode.toString()
+            Map rData = getRoomMatrix()[rCode] as Map
+            canceledRoom = (rData?.roomName ?: rCode) as String
+            addChildHistory(canceledRoom, "canceled")
+        } else {
+            // Nothing mid-clean (waiting to start, delayed, or between rooms): record the sequence itself
+            addChildHistory(getSeqName(seqIdx), "canceled")
+        }
     }
 
     removeActiveSequence(seqKey)
     refreshVacuumErrors()
     updateVisualLights()
-    
-    if (regularCompletion) { updateDashboardHtml("${getSeqName(seqIdx)} completed.") }
-    else { updateDashboardHtml("${getSeqName(seqIdx)} aborted.") }
+
+    if (regularCompletion) {
+        updateDashboardHtml("${getSeqName(seqIdx)} completed.")
+    } else if (canceledRoom) {
+        updateDashboardHtml("${getSeqName(seqIdx)} canceled (was cleaning ${canceledRoom}).")
+    } else {
+        updateDashboardHtml("${getSeqName(seqIdx)} canceled.")
+    }
 }
 
 void compileAndPublishSequenceList() {
@@ -2173,7 +2613,7 @@ void compileAndPublishSequenceList() {
         if (settings["seqEnabled_${s}"] == false) continue
 
         String seqName = getSeqName(s)
-        List<String> sortedRoomCodes = getSortedRooms(s)
+        List<Map> steps = getSequenceSteps(s)
 
         def rawTime = settings["seqTime_${s}"]
         List daysList = normalizeToList(settings["seqDays_${s}"])
@@ -2193,27 +2633,28 @@ void compileAndPublishSequenceList() {
         }
 
         Map vacRooms = [:]
-        sortedRoomCodes.each { roomCode ->
-            Map roomMeta = matrix[roomCode] as Map
+        steps.each { Map step ->
+            Map roomMeta = matrix[step.code.toString()] as Map
             if (roomMeta) {
                 int vIdx = roomMeta.vacuumIndex as int
                 if (vIdx > 5) vIdx = 5
                 if (!vacRooms[vIdx]) vacRooms[vIdx] = []
-                vacRooms[vIdx] << roomCode
+                vacRooms[vIdx] << step      // the same room can appear more than once; each entry is listed
             }
         }
 
-        vacRooms.each { vIdx, rooms ->
-            String vacLabel = matrix[rooms[0].toString()]?.vacLabel ?: "Vac ${vIdx}"
+        vacRooms.each { vIdx, vacSteps ->
+            String vacLabel = matrix[vacSteps[0].code.toString()]?.vacLabel ?: "Vac ${vIdx}"
             StringBuilder block = new StringBuilder("<b>${seqName} (${vacLabel})</b><br>Scheduled: ${scheduleText}<br>")
-            rooms.each { roomCode ->
-                Map roomMeta = matrix[roomCode.toString()] as Map
+            vacSteps.each { Map step ->
+                String roomCode = step.slot      // per-entry settings are keyed by the entry id
+                Map roomMeta = matrix[step.code.toString()] as Map
                 String delayStr = ""
                 if (settings["seq_${s}_delayEnable_${roomCode}"] as Boolean) {
                     int count = (settings["seq_${s}_delayCount_${roomCode}"] ?: 1) as int
                     List<String> devNames = []
                     for (int i = 1; i <= count; i++) {
-                        def dev = firstOrNull(settings[roomDelaySettingName(s, roomCode.toString(), "delayDevice", i)])
+                        def dev = firstOrNull(settings[roomDelaySettingName(s, roomCode, "delayDevice", i)])
                         if (dev) devNames << dev.displayName.toString()
                     }
                     if (devNames.size() > 0) {
