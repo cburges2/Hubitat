@@ -43,8 +43,8 @@
 
 definition(
   name: "Snow Depth Meter",
-  namespace: "Hubitat",
-  author: "Claude AI",
+  namespace: "mircolino",
+  author: "Mirco Caramori",
   description: "Measures snowfall (rate, hourly, daily, weekly, monthly, yearly) from an Ecowitt RF (WH54) laser distance sensor",
   category: "Convenience",
   iconUrl: "",
@@ -125,7 +125,7 @@ private String statusHtml() {
   return ("<b>Air distance:</b> ${cd.currentValue('airDistance')} ${unit} (last reading ${last})<br>" +
           "<b>Snow rate:</b> ${cd.currentValue('snowRate')} ${unit}/h<br>" +
           "<b>Hour:</b> ${cd.currentValue('snowHourly')} ${unit} &nbsp; <b>Day:</b> ${cd.currentValue('snowDaily')} ${unit} &nbsp; " +
-          "<b>Week:</b> ${cd.currentValue('snowWeekly')} ${unit}<br>" +
+          "<b>Yesterday:</b> ${cd.currentValue('snowYesterday')} ${unit} &nbsp; <b>Week:</b> ${cd.currentValue('snowWeekly')} ${unit}<br>" +
           "<b>Month:</b> ${cd.currentValue('snowMonthly')} ${unit} &nbsp; <b>Year/season:</b> ${cd.currentValue('snowYearly')} ${unit}<br>" +
           "<b>Last month:</b> ${cd.currentValue('snowLastMonth')} ${unit} &nbsp; <b>Last season:</b> ${cd.currentValue('snowLastYear')} ${unit}<br>" +
           "<small>smoothed level ${state.levelMm} mm, reference ${state.dayRefDepth} mm</small>")
@@ -204,7 +204,7 @@ private void ensureChild() {
 
   if (cd == null) {
     try {
-      cd = addChildDevice("Hubitat", "Snow Depth Meter", childDni(), [name: "Snow Depth Meter", label: label, isComponent: true])
+      cd = addChildDevice("mircolino", "Snow Depth Meter", childDni(), [name: "Snow Depth Meter", label: label, isComponent: true])
       log.info "Snow Depth Meter: created device '${label}'"
     }
     catch (Exception e) {
@@ -247,6 +247,7 @@ private void publishAll() {
   //
   sendText("status", "OK")
   sendSnow("snowDaily", stateOrZero("snowDay"))
+  sendSnow("snowYesterday", stateOrZero("snowYesterday"))
   sendSnow("snowWeekly", stateOrZero("snowWeek"))
   sendSnow("snowMonthly", stateOrZero("snowMonth"))
   sendSnow("snowYearly", stateOrZero("snowYear"))
@@ -631,6 +632,9 @@ void storeDaily() {
   days[day] = stateOrZero("snowDay").toFloat().round(1).toBigDecimal()
   state.globalDays = days
 
+  state.snowYesterday = stateOrZero("snowDay")
+  sendSnow("snowYesterday", stateOrZero("snowYesterday"))
+
   state.snowDay = 0.0
   sendSnow("snowDaily", 0.0)
   sendText("monthDepthStats", days.toString())
@@ -676,7 +680,7 @@ void setTotal(String attribute, BigDecimal value) {
   //
   // Correct one total directly (the child's setSnow... commands). Values are in inches (mm if metric).
   //
-  Map keys = [snowDaily: "snowDay", snowWeekly: "snowWeek", snowMonthly: "snowMonth", snowYearly: "snowYear",
+  Map keys = [snowDaily: "snowDay", snowYesterday: "snowYesterday", snowWeekly: "snowWeek", snowMonthly: "snowMonth", snowYearly: "snowYear",
               snowLastMonth: "snowLastMonth", snowLastYear: "snowLastYear"]
 
   String key = keys[attribute]
@@ -704,6 +708,7 @@ void resetSnowTotals() {
   log.info "Snow Depth Meter: resetting the snow totals (last season's total is kept)"
 
   state.snowDay = 0.0
+  state.snowYesterday = 0.0
   state.snowWeek = 0.0
   state.snowMonth = 0.0
   state.snowYear = 0.0
@@ -752,7 +757,7 @@ void logStatus() {
   log.info "sensor: ${rfSensor?.displayName} | system: ${unitSystemIsMetric() ? 'metric' : 'imperial'} | smoothing: ${snowSmoothingReadings()} readings | sensitivity: ${depthThresholdMm()} mm | rate window: ${snowRateWindowMinutes()} min | stop after: ${snowStopMinutes()} min | week starts: ${settings.weekStartDay ?: 'SUN'}"
   log.info "last reading: ${state.lastReadingT ? ((now() - (state.lastReadingT as Long)) / 1000).toInteger() + ' s ago' : 'never'} | latest raw level ${state.latestDepthMm} mm | smoothed level ${state.levelMm} mm (readings: ${state.recent}) | reference ${state.dayRefDepth} mm | hour start ${state.hourStartDepth} mm"
   log.info "highest level ${state.peakMm} mm | last new high: ${state.lastEvidenceT ? ((now() - (state.lastEvidenceT as Long)) / 60000).toInteger() + ' min ago' : 'none'} | time between the last rises: ${state.intervalMs ? ((state.intervalMs as Long) / 60000).toInteger() + ' min' : 'n/a'}"
-  log.info "totals (${snowUnit()}): day ${state.snowDay} | week ${state.snowWeek} | month ${state.snowMonth} | year ${state.snowYear} | last month ${state.snowLastMonth} | last season ${state.snowLastYear}"
+  log.info "totals (${snowUnit()}): day ${state.snowDay} | yesterday ${state.snowYesterday} | week ${state.snowWeek} | month ${state.snowMonth} | year ${state.snowYear} | last month ${state.snowLastMonth} | last season ${state.snowLastYear}"
 
   if (state.latestDepthMm == null) log.warn "No air height reading has been received yet."
 }
